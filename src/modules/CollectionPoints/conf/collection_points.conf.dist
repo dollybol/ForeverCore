@@ -1,0 +1,37 @@
+###############################################################################
+# Collection Points - boss kill points (shop points)
+#
+# Points are stored in auth.account_shop_points (the same balance the in-game
+# shop uses) and credited per game account, so new characters on the same
+# account cannot earn a boss reward again.
+#
+# Boss lists live in the world database:
+#   world.collection_points_instance (InstanceKey, Name, Kind, ResetInterval, ClearBonus, Enabled, Ordering)
+#   world.collection_points_boss     (CreatureEntry, InstanceKey, Name, RequiredForClear, Enabled)
+# Kind: 0 = 5-player dungeon, 1 = raid.
+# ResetInterval uses the client MapDifficulty values: 0 = permanent (one per account),
+# 1 = daily, 2 = weekly, 3 = three days, 4 = five days. Reset boundaries follow
+# ResetSchedule.WeekDay / ResetSchedule.Hour from worldserver.conf.
+#
+# Reload the tables and these settings at runtime with: .collection reload (GM)
+###############################################################################
+
+[worldserver]
+
+# Master switch. With 0 nothing is credited and the add-on panel shows it as disabled.
+CollectionPoints.Enable = 0
+
+# Points for each boss kill (kind 0 = 5-player dungeon, kind 1 = raid).
+CollectionPoints.DungeonBossPoints = 1
+CollectionPoints.RaidBossPoints = 5
+
+# Extra points when every required boss of one instance has been credited:
+# dungeons once per account (ResetInterval 0), raids once per reset period.
+CollectionPoints.DungeonClearBonus = 1
+CollectionPoints.RaidClearBonus = 5
+
+# Send the "first kill" chat line to the players who got credit.
+CollectionPoints.Announce = 1
+
+# Log every credit (Logger.module.collectionpoints, level 3 = info).
+Logger.module.collectionpoints = 3,Console Server

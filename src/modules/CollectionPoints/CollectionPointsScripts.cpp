@@ -1,0 +1,532 @@
+/*
+ * CollectionPoints - first-kill points for dungeon and raid bosses.
+ *
+ * Boss lists are configured in the world database (collection_points_instance / collection_points_boss);
+ * progress and the account balance live in characters.collection_points_* and auth.account_shop_points.
+ * The whole feature is off until CollectionPoints.Enable = 1 in the config.
+ */
+
+#include "ScriptMgr.h"
+#include "Chat.h"
+#include "ChatCommand.h"
+#include "ChatPackets.h"
+#include "Config.h"
+#include "Creature.h"
+#include "DatabaseEnv.h"
+#include "InstanceResetSchedule.h"
+#include "Log.h"
+#include "Map.h"
+#include "Player.h"
+#include "RBAC.h"
+#include "StringFormat.h"
+#include "World.h"
+#include "WorldSession.h"
+
+#include <ctime>
+#include <map>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using namespace Trinity::ChatCommands;
+
+namespace
+{
+enum CollectionKind : uint8
+{
+    KIND_DUNGEON = 0,
+    KIND_RAID    = 1
+};
+
+struct CollectionInstance
+{
+    std::string Key;
+    std::string Name;
+    uint8 Kind = KIND_DUNGEON;
+    uint8 ResetInterval = 0;      // MapDifficultyResetInterval: 0 permanent, 1 daily, 2 weekly, 3 three days, 4 five days
+    bool ClearBonus = true;
+    int32 Ordering = 0;
+};
+
+struct CollectionBoss
+{
+    uint32 Entry = 0;
+    std::string InstanceKey;
+    std::string Name;
+    bool RequiredForClear = true;
+};
+
+struct CollectionSettings
+{
+    bool Enabled = false;
+    uint32 DungeonBossPoints = 1;
+    uint32 RaidBossPoints = 5;
+    uint32 DungeonClearBonus = 1;
+    uint32 RaidClearBonus = 5;
+    bool Announce = true;
+    int32 ResetWeekDay = 2;
+    int32 ResetHour = 8;
+};
+
+class CollectionPointsMgr
+{
+public:
+    static CollectionPointsMgr& Instance()
+    {
+        static CollectionPointsMgr instance;
+        return instance;
+    }
+
+    void LoadSettings()
+    {
+        _settings.Enabled = sConfigMgr->GetBoolDefault("CollectionPoints.Enable", false);
+        _settings.DungeonBossPoints = uint32(std::max(0, sConfigMgr->GetIntDefault("CollectionPoints.DungeonBossPoints", 1)));
+        _settings.RaidBossPoints = uint32(std::max(0, sConfigMgr->GetIntDefault("CollectionPoints.RaidBossPoints", 5)));
+        _settings.DungeonClearBonus = uint32(std::max(0, sConfigMgr->GetIntDefault("CollectionPoints.DungeonClearBonus", 1)));
+        _settings.RaidClearBonus = uint32(std::max(0, sConfigMgr->GetIntDefault("CollectionPoints.RaidClearBonus", 5)));
+        _settings.Announce = sConfigMgr->GetBoolDefault("CollectionPoints.Announce", true);
+        _settings.ResetWeekDay = sConfigMgr->GetIntDefault("ResetSchedule.WeekDay", 2);
+        _settings.ResetHour = sConfigMgr->GetIntDefault("ResetSchedule.Hour", 8);
+    }
+
+    void EnsureTables()
+    {
+        CharacterDatabase.DirectPExecute(
+            "CREATE TABLE IF NOT EXISTS `collection_points_boss` ("
+            "`AccountID` INT UNSIGNED NOT NULL,"
+            "`CreatureEntry` INT UNSIGNED NOT NULL,"
+            "`PeriodKey` INT UNSIGNED NOT NULL DEFAULT 0,"
+            "`Points` INT UNSIGNED NOT NULL DEFAULT 0,"
+            "`ClaimedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+            "PRIMARY KEY (`AccountID`,`CreatureEntry`,`PeriodKey`)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        CharacterDatabase.DirectPExecute(
+            "CREATE TABLE IF NOT EXISTS `collection_points_clear` ("
+            "`AccountID` INT UNSIGNED NOT NULL,"
+            "`InstanceKey` VARCHAR(64) NOT NULL,"
+            "`PeriodKey` INT UNSIGNED NOT NULL DEFAULT 0,"
+            "`Points` INT UNSIGNED NOT NULL DEFAULT 0,"
+            "`ClaimedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+            "PRIMARY KEY (`AccountID`,`InstanceKey`,`PeriodKey`)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    }
+
+    void LoadTables()
+    {
+        _instances.clear();
+        _instanceOrder.clear();
+        _bosses.clear();
+        _bossByEntry.clear();
+
+        if (QueryResult result = WorldDatabase.Query(
+            "SELECT InstanceKey, Name, Kind, ResetInterval, ClearBonus, Ordering FROM collection_points_instance WHERE Enabled = 1 ORDER BY Ordering, InstanceKey"))
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+                CollectionInstance inst;
+                inst.Key = fields[0].GetString();
+                inst.Name = Sanitize(fields[1].GetString());
+                inst.Kind = fields[2].GetUInt8();
+                inst.ResetInterval = fields[3].GetUInt8();
+                inst.ClearBonus = fields[4].GetUInt8() != 0;
+                inst.Ordering = fields[5].GetInt32();
+                if (inst.Key.empty() || _instances.count(inst.Key))
+                    continue;
+                _instances.emplace(inst.Key, inst);
+                _instanceOrder.push_back(inst.Key);
+            } while (result->NextRow());
+        }
+
+        if (QueryResult result = WorldDatabase.Query(
+            "SELECT CreatureEntry, InstanceKey, Name, RequiredForClear FROM collection_points_boss WHERE Enabled = 1"))
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+                CollectionBoss boss;
+                boss.Entry = fields[0].GetUInt32();
+                boss.InstanceKey = fields[1].GetString();
+                boss.Name = Sanitize(fields[2].GetString());
+                boss.RequiredForClear = fields[3].GetUInt8() != 0;
+                if (!boss.Entry || !_instances.count(boss.InstanceKey))
+                {
+                    TC_LOG_ERROR("module.collectionpoints", "collection_points_boss {} references an unknown instance '{}'", boss.Entry, boss.InstanceKey);
+                    continue;
+                }
+                if (_bossByEntry.count(boss.Entry))
+                {
+                    TC_LOG_ERROR("module.collectionpoints", "collection_points_boss {} is listed more than once", boss.Entry);
+                    continue;
+                }
+                _bosses.push_back(boss);
+                _bossByEntry.emplace(boss.Entry, boss);
+            } while (result->NextRow());
+        }
+
+        TC_LOG_INFO("module.collectionpoints", "Loaded {} collection point instances and {} bosses (enabled={})",
+            _instances.size(), _bosses.size(), _settings.Enabled);
+    }
+
+    CollectionSettings const& Settings() const { return _settings; }
+
+    uint32 BossPoints(CollectionInstance const& inst) const
+    {
+        return inst.Kind == KIND_RAID ? _settings.RaidBossPoints : _settings.DungeonBossPoints;
+    }
+
+    uint32 ClearPoints(CollectionInstance const& inst) const
+    {
+        return inst.Kind == KIND_RAID ? _settings.RaidClearBonus : _settings.DungeonClearBonus;
+    }
+
+    uint32 GetBalance(uint32 accountId) const
+    {
+        if (QueryResult result = LoginDatabase.PQuery("SELECT Points FROM account_shop_points WHERE AccountID = {}", accountId))
+            return (*result)[0].GetUInt32();
+        return 0;
+    }
+
+    void AddBalance(uint32 accountId, uint32 points) const
+    {
+        if (!points)
+            return;
+        LoginDatabase.DirectPExecute(
+            "INSERT INTO account_shop_points (AccountID, Points) VALUES ({0}, {1}) "
+            "ON DUPLICATE KEY UPDATE Points = Points + {1}", accountId, points);
+    }
+
+    void OnCreatureKill(Player* killer, Creature* killed)
+    {
+        if (!_settings.Enabled || !killer || !killed)
+            return;
+
+        auto bossItr = _bossByEntry.find(killed->GetEntry());
+        if (bossItr == _bossByEntry.end())
+            return;
+
+        Map* map = killed->GetMap();
+        if (!map)
+            return;
+
+        CollectionBoss const& boss = bossItr->second;
+        CollectionInstance const& inst = _instances.at(boss.InstanceKey);
+        uint32 const periodKey = GetPeriodKey(inst, std::time(nullptr));
+
+        // every real player in the same instance gets credit; bots are skipped
+        for (MapReference const& ref : map->GetPlayers())
+        {
+            Player* player = ref.GetSource();
+            if (!player || !player->GetSession() || player->GetSession()->IsBot())
+                continue;
+            uint32 accountId = player->GetSession()->GetAccountId();
+            if (!accountId)
+                continue;
+            GrantBossKill(accountId, player, boss, inst, periodKey);
+        }
+    }
+
+    void HandleAddonQuery(Player* player, std::string const& seq)
+    {
+        if (!player || !player->GetSession())
+            return;
+
+        uint32 accountId = player->GetSession()->GetAccountId();
+        if (!_settings.Enabled)
+        {
+            SendAddonLine(player, "X|" + seq + "|disabled");
+            return;
+        }
+
+        uint32 balance = GetBalance(accountId);
+        uint32 earnedTotal = 0;
+        if (QueryResult result = CharacterDatabase.PQuery(
+            "SELECT COALESCE((SELECT SUM(Points) FROM collection_points_boss WHERE AccountID = {0}), 0) + "
+            "COALESCE((SELECT SUM(Points) FROM collection_points_clear WHERE AccountID = {0}), 0)", accountId))
+            earnedTotal = (*result)[0].GetUInt32();
+
+        SendAddonLine(player, "T|" + seq + "|" + std::to_string(balance) + "|" + std::to_string(earnedTotal));
+
+        std::set<uint64> credits;
+        if (QueryResult result = CharacterDatabase.PQuery("SELECT CreatureEntry, PeriodKey FROM collection_points_boss WHERE AccountID = {}", accountId))
+        {
+            do
+            {
+                uint32 entry = (*result)[0].GetUInt32();
+                uint32 pk = (*result)[1].GetUInt32();
+                credits.insert((uint64(entry) << 32) | pk);
+            } while (result->NextRow());
+        }
+        std::set<std::string> clears;
+        if (QueryResult result = CharacterDatabase.PQuery("SELECT InstanceKey, PeriodKey FROM collection_points_clear WHERE AccountID = {}", accountId))
+        {
+            do
+            {
+                clears.insert((*result)[0].GetString() + "#" + std::to_string((*result)[1].GetUInt32()));
+            } while (result->NextRow());
+        }
+
+        time_t const now = std::time(nullptr);
+        for (std::string const& key : _instanceOrder)
+        {
+            CollectionInstance const& inst = _instances.at(key);
+            uint32 const periodKey = GetPeriodKey(inst, now);
+            bool const clearEarned = clears.count(inst.Key + "#" + std::to_string(periodKey)) != 0;
+            SendAddonLine(player, "I|" + seq + "|" + inst.Key + "|" + inst.Name + "|" + std::to_string(inst.Kind) + "|"
+                + std::to_string(ClearPoints(inst)) + "|" + (clearEarned ? "1" : "0"));
+            for (CollectionBoss const& boss : _bosses)
+            {
+                if (boss.InstanceKey != inst.Key)
+                    continue;
+                bool const earned = credits.count((uint64(boss.Entry) << 32) | periodKey) != 0;
+                SendAddonLine(player, "B|" + seq + "|" + inst.Key + "|" + boss.Name + "|" + std::to_string(boss.Entry)
+                    + "|" + std::to_string(BossPoints(inst)) + "|" + (earned ? "1" : "0"));
+            }
+        }
+        SendAddonLine(player, "E|" + seq);
+    }
+
+    void PrintPlayerList(ChatHandler* handler, Player* player) const
+    {
+        if (!_settings.Enabled)
+        {
+            handler->SendSysMessage("积分系统当前未开启。");
+            return;
+        }
+        uint32 accountId = player->GetSession()->GetAccountId();
+        uint32 balance = GetBalance(accountId);
+        uint32 earnedTotal = 0;
+        if (QueryResult result = CharacterDatabase.PQuery(
+            "SELECT COALESCE((SELECT SUM(Points) FROM collection_points_boss WHERE AccountID = {0}), 0) + "
+            "COALESCE((SELECT SUM(Points) FROM collection_points_clear WHERE AccountID = {0}), 0)", accountId))
+            earnedTotal = (*result)[0].GetUInt32();
+        handler->SendSysMessage(Trinity::StringFormat("积分余额：{}，已通过击杀首领获得：{} 积分", balance, earnedTotal));
+
+        std::set<uint64> credits;
+        if (QueryResult result = CharacterDatabase.PQuery("SELECT CreatureEntry, PeriodKey FROM collection_points_boss WHERE AccountID = {}", accountId))
+        {
+            do
+                credits.insert((uint64((*result)[0].GetUInt32()) << 32) | (*result)[1].GetUInt32());
+            while (result->NextRow());
+        }
+        time_t const now = std::time(nullptr);
+        for (std::string const& key : _instanceOrder)
+        {
+            CollectionInstance const& inst = _instances.at(key);
+            uint32 const periodKey = GetPeriodKey(inst, now);
+            uint32 done = 0, total = 0;
+            for (CollectionBoss const& boss : _bosses)
+            {
+                if (boss.InstanceKey != inst.Key)
+                    continue;
+                ++total;
+                if (credits.count((uint64(boss.Entry) << 32) | periodKey))
+                    ++done;
+            }
+            handler->SendSysMessage(Trinity::StringFormat("{}：{}/{} 已领取", inst.Name, done, total));
+        }
+    }
+
+private:
+    static std::string Sanitize(std::string name)
+    {
+        for (char& c : name)
+            if (c == '|' || c == '\r' || c == '\n')
+                c = ' ';
+        return name;
+    }
+
+    uint32 GetPeriodKey(CollectionInstance const& inst, time_t now) const
+    {
+        if (!inst.ResetInterval)
+            return 0;
+
+        std::tm dateTime{};
+#ifdef _WIN32
+        localtime_s(&dateTime, &now);
+#else
+        localtime_r(&now, &dateTime);
+#endif
+        auto reset = InstanceResetSchedule::GetResetTime(inst.ResetInterval, dateTime, _settings.ResetHour, _settings.ResetWeekDay, false);
+        if (!reset)
+            return uint32(now / 86400);
+        return uint32(*reset);
+    }
+
+    bool HasBossCredit(uint32 accountId, uint32 entry, uint32 periodKey) const
+    {
+        return CharacterDatabase.PQuery(
+            "SELECT 1 FROM collection_points_boss WHERE AccountID = {} AND CreatureEntry = {} AND PeriodKey = {}", accountId, entry, periodKey) != nullptr;
+    }
+
+    bool HasClearCredit(uint32 accountId, std::string const& instanceKey, uint32 periodKey) const
+    {
+        return CharacterDatabase.PQuery(
+            "SELECT 1 FROM collection_points_clear WHERE AccountID = {} AND InstanceKey = '{}' AND PeriodKey = {}", accountId, instanceKey, periodKey) != nullptr;
+    }
+
+    void GrantBossKill(uint32 accountId, Player* player, CollectionBoss const& boss, CollectionInstance const& inst, uint32 periodKey)
+    {
+        if (HasBossCredit(accountId, boss.Entry, periodKey))
+            return;
+
+        uint32 const points = BossPoints(inst);
+        CharacterDatabase.DirectPExecute(
+            "INSERT INTO collection_points_boss (AccountID, CreatureEntry, PeriodKey, Points) VALUES ({}, {}, {}, {})",
+            accountId, boss.Entry, periodKey, points);
+        AddBalance(accountId, points);
+
+        if (_settings.Announce && player && player->GetSession())
+            ChatHandler(player->GetSession()).SendSysMessage(Trinity::StringFormat("首次击杀 {}，获得 {} 积分！", boss.Name, points));
+
+        TC_LOG_INFO("module.collectionpoints", "account {} credited for boss {} ({}) in {} (+{} points)",
+            accountId, boss.Entry, boss.Name, inst.Key, points);
+
+        if (!inst.ClearBonus)
+            return;
+
+        bool hasRequired = false;
+        for (CollectionBoss const& required : _bosses)
+        {
+            if (required.InstanceKey != inst.Key || !required.RequiredForClear)
+                continue;
+            hasRequired = true;
+            if (!HasBossCredit(accountId, required.Entry, periodKey))
+                return;
+        }
+        if (!hasRequired || HasClearCredit(accountId, inst.Key, periodKey))
+            return;
+
+        uint32 const clearPoints = ClearPoints(inst);
+        CharacterDatabase.DirectPExecute(
+            "INSERT INTO collection_points_clear (AccountID, InstanceKey, PeriodKey, Points) VALUES ({}, '{}', {}, {})",
+            accountId, inst.Key, periodKey, clearPoints);
+        AddBalance(accountId, clearPoints);
+
+        if (_settings.Announce && player && player->GetSession())
+            ChatHandler(player->GetSession()).SendSysMessage(Trinity::StringFormat("全部首领已击败，完成 {} 全通，额外获得 {} 积分！", inst.Name, clearPoints));
+
+        TC_LOG_INFO("module.collectionpoints", "account {} cleared {} (+{} points)", accountId, inst.Key, clearPoints);
+    }
+
+    static void SendAddonLine(Player* player, std::string const& line)
+    {
+        WorldPackets::Chat::Chat packet;
+        packet.Initialize(CHAT_MSG_WHISPER, LANG_ADDON, player, player, line, 0, "", DEFAULT_LOCALE, "CPS");
+        player->GetSession()->SendPacket(packet.Write());
+    }
+
+    CollectionSettings _settings;
+    std::map<std::string, CollectionInstance> _instances;
+    std::vector<std::string> _instanceOrder;
+    std::vector<CollectionBoss> _bosses;
+    std::unordered_map<uint32, CollectionBoss> _bossByEntry;
+};
+
+class collection_points_world : public WorldScript
+{
+public:
+    collection_points_world() : WorldScript("collection_points_world") { }
+
+    void OnConfigLoad(bool /*reload*/) override
+    {
+        CollectionPointsMgr::Instance().LoadSettings();
+    }
+
+    void OnStartup() override
+    {
+        CollectionPointsMgr::Instance().LoadSettings();
+        CollectionPointsMgr::Instance().EnsureTables();
+        CollectionPointsMgr::Instance().LoadTables();
+    }
+};
+
+class collection_points_player : public PlayerScript
+{
+public:
+    collection_points_player() : PlayerScript("collection_points_player") { }
+
+    void OnCreatureKill(Player* killer, Creature* killed) override
+    {
+        CollectionPointsMgr::Instance().OnCreatureKill(killer, killed);
+    }
+
+    void OnAddonMessageSent(Player* player, uint32 /*type*/, std::string const& prefix, std::string const& text, Player* /*receiver*/) override
+    {
+        Handle(player, prefix, text);
+    }
+
+    void OnAddonMessageSent(Player* player, uint32 /*type*/, std::string const& prefix, std::string const& text, Group* /*group*/) override
+    {
+        Handle(player, prefix, text);
+    }
+
+private:
+    static void Handle(Player* player, std::string const& prefix, std::string const& text)
+    {
+        if (prefix != "CPS" || !player || !player->GetSession() || player->GetSession()->IsBot())
+            return;
+        if (text.size() < 2 || text[0] != 'Q' || text[1] != '|')
+            return;
+        // "Q|<seq>"
+        std::string seq = text.substr(2, 16);
+        if (seq.empty() || seq.find_first_not_of("0123456789abcdef") != std::string::npos)
+            return;
+        CollectionPointsMgr::Instance().HandleAddonQuery(player, seq);
+    }
+};
+
+class collection_points_commandscript : public CommandScript
+{
+public:
+    collection_points_commandscript() : CommandScript("collection_points_commandscript") { }
+
+    std::span<ChatCommandBuilder const> GetCommands() const override
+    {
+        static ChatCommandTable table =
+        {
+            { "list",   HandleListCommand,   rbac::RBAC_PERM_JOIN_NORMAL_BG, Console::No },
+            { "reload", HandleReloadCommand, rbac::RBAC_PERM_COMMAND_GM,     Console::Yes },
+            { "status", HandleStatusCommand, rbac::RBAC_PERM_COMMAND_GM,     Console::Yes },
+        };
+        static ChatCommandTable root =
+        {
+            { "collection", table },
+        };
+        return root;
+    }
+
+    static bool HandleListCommand(ChatHandler* handler)
+    {
+        Player* player = handler->GetPlayer();
+        if (!player)
+            return false;
+        CollectionPointsMgr::Instance().PrintPlayerList(handler, player);
+        return true;
+    }
+
+    static bool HandleReloadCommand(ChatHandler* handler)
+    {
+        CollectionPointsMgr::Instance().LoadSettings();
+        CollectionPointsMgr::Instance().LoadTables();
+        handler->SendSysMessage("Collection points settings and boss tables reloaded.");
+        return true;
+    }
+
+    static bool HandleStatusCommand(ChatHandler* handler)
+    {
+        auto const& settings = CollectionPointsMgr::Instance().Settings();
+        handler->SendSysMessage(Trinity::StringFormat("CollectionPoints: enabled={}, dungeon boss={}, raid boss={}, dungeon clear={}, raid clear={}",
+            settings.Enabled ? 1 : 0, settings.DungeonBossPoints, settings.RaidBossPoints, settings.DungeonClearBonus, settings.RaidClearBonus));
+        return true;
+    }
+};
+}
+
+void AddSC_collection_points()
+{
+    new collection_points_world();
+    new collection_points_player();
+    new collection_points_commandscript();
+}
