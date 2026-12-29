@@ -1,0 +1,7 @@
+## Interface: 16001
+## Title: Collection Points
+## Notes: Boss first-kill points panel (server module CollectionPoints)
+## Author: ForeverCore
+## Version: 1.0.0
+
+CollectionPoints.lua
