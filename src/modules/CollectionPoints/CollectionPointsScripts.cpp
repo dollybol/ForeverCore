@@ -442,15 +442,30 @@ public:
     }
 };
 
+// Deaths are reported through AllCreatureScript::OnCreatureJustDied instead of PlayerScript::OnCreatureKill:
+// PlayerScript::OnCreatureKill only fires when the killing blow came from the player itself, so a pet, guardian
+// or totem kill would never credit the boss. OnCreatureJustDied fires for every creature death; the boss entry
+// is checked first so non-boss deaths cost one hash lookup and return.
+class collection_points_creature : public AllCreatureScript
+{
+public:
+    collection_points_creature() : AllCreatureScript("collection_points_creature") { }
+
+    void OnCreatureJustDied(Creature* creature, Unit* killer) override
+    {
+        if (!creature || !killer)
+            return;
+        Player* killerPlayer = killer->GetCharmerOrOwnerPlayerOrPlayerItself();
+        if (!killerPlayer)
+            return;
+        CollectionPointsMgr::Instance().OnCreatureKill(killerPlayer, creature);
+    }
+};
+
 class collection_points_player : public PlayerScript
 {
 public:
     collection_points_player() : PlayerScript("collection_points_player") { }
-
-    void OnCreatureKill(Player* killer, Creature* killed) override
-    {
-        CollectionPointsMgr::Instance().OnCreatureKill(killer, killed);
-    }
 
     void OnAddonMessageSent(Player* player, uint32 /*type*/, std::string const& prefix, std::string const& text, Player* /*receiver*/) override
     {
@@ -527,6 +542,7 @@ public:
 void AddSC_collection_points()
 {
     new collection_points_world();
+    new collection_points_creature();
     new collection_points_player();
     new collection_points_commandscript();
 }

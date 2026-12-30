@@ -1,4 +1,4 @@
--- CollectionPoints: shows the account's boss first-kill point progress from the CollectionPoints server module.
+-- CollectionPoints: card panel for the account's boss first-kill point progress (server module CollectionPoints).
 -- Communication: hidden add-on messages under the "CPS" prefix.
 
 local ADDON, ns = ...
@@ -6,40 +6,48 @@ local ADDON, ns = ...
 local PREFIX = "CPS"
 local isCN = (GetLocale and GetLocale() == "zhCN")
 local L = isCN and {
-    title = "首领击杀积分",
+    windowTitle = "成就奖励",
+    tabDungeonBoss = "五人本",
+    tabRaidBoss = "团本首领",
+    progress = "击杀进度：%d/%d",
     balance = "积分余额：%s",
     earned = "已通过首领获得：%s",
+    pointsCaption = "积分余额：$%s",
+    pointsNote = "可用于商城购物",
+    minimapTip = "成就奖励",
+    minimapHint = "点击打开成就奖励，拖动可移动位置",
     refresh = "刷新",
-    close = "关闭",
     disabled = "积分系统当前未开启。",
     timeout = "查询超时，请稍后重试。",
     dungeon = "5人副本",
     raid = "团队副本",
-    clear = "全通奖励 +%d：%s",
+    clear = "全通 +%d",
     earnedMark = "已领取",
     notEarnedMark = "未领取",
-    bossLine = "  %s  +%d 积分  [%s]",
-    header = "%s：%s（%d/%d）",
+    pts = "+%d 积分",
     noData = "暂无数据",
-    grouped = "组队",
     seqFail = "无法发送查询请求。",
 } or {
-    title = "Boss Kill Points",
+    windowTitle = "Achievement Rewards",
+    tabDungeonBoss = "Dungeons",
+    tabRaidBoss = "Raid Bosses",
+    progress = "Killed: %d/%d",
     balance = "Shop points: %s",
     earned = "Earned from bosses: %s",
+    pointsCaption = "Shop points: $%s",
+    pointsNote = "Can be spent in the in-game shop",
+    minimapTip = "Achievement Rewards",
+    minimapHint = "Click to open Achievement Rewards, drag to move",
     refresh = "Refresh",
-    close = "Close",
     disabled = "Collection points are disabled on this server.",
     timeout = "Query timed out, try again.",
     dungeon = "Dungeon",
     raid = "Raid",
-    clear = "Clear bonus +%d: %s",
+    clear = "Clear +%d",
     earnedMark = "Earned",
     notEarnedMark = "Not earned",
-    bossLine = "  %s  +%d pts  [%s]",
-    header = "%s: %s (%d/%d)",
+    pts = "+%d pts",
     noData = "No data",
-    grouped = "Grouped",
     seqFail = "Could not send the query.",
 }
 
@@ -49,7 +57,79 @@ elseif RegisterAddonMessagePrefix then
     pcall(RegisterAddonMessagePrefix, PREFIX)
 end
 
-local pending = nil      -- { seq, expires, instances, order, total }
+-- Recommended level of each instance (same ranges the client's Group Finder uses), to sort low -> high.
+local INSTANCE_LEVEL = {
+    ragefire_chasm = 13, hall_of_thanes = 13,
+    wailing_caverns = 15, ruins_of_lordaeron = 15,
+    deadmines = 17,
+    shadowfang_keep = 20,
+    blackfathom_deeps = 24, the_stockade = 24,
+    excavation_site_wetlands = 26, city_of_dalaran = 28,
+    gnomeregan = 29, razorfen_kraul = 29,
+    scarlet_monastery = 30,
+    the_drowned_city = 35, razorfen_downs = 37,
+    kroldok_stronghold = 40, uldaman = 41,
+    zulfarrak = 44, maraudon = 46, alcaz_prison = 48, sunken_temple = 50,
+    blackrock_depths = 52, dire_maul = 54,
+    blackrock_spire = 55, blackmaw_hold = 55,
+    scholomance = 58, stratholme = 58, shapers_terrace = 58,
+    onyxia = 60, mc = 60, bwl = 60, zulgurub = 60, aq20 = 60, aq40 = 60, naxx = 60, hyjal = 60, barrow = 60,
+}
+
+-- A portrait icon per instance (built-in classic icons); claimed bosses show it in colour, others greyed out.
+local INSTANCE_ICON = {
+    deadmines = "INV_Misc_Bandana_03",
+    the_stockade = "INV_Misc_Key_03",
+    shadowfang_keep = "Ability_Rogue_Ambush",
+    wailing_caverns = "Spell_Nature_Regeneration",
+    blackfathom_deeps = "Spell_Shadow_ShadowBolt",
+    gnomeregan = "INV_Misc_Gear_01",
+    ragefire_chasm = "Spell_Fire_Fireball02",
+    razorfen_kraul = "INV_Misc_Bone_01",
+    razorfen_downs = "INV_Misc_Bone_02",
+    scarlet_monastery = "Spell_Holy_HolyBolt",
+    zulfarrak = "INV_Misc_Bone_03",
+    maraudon = "Spell_Nature_HealingTouch",
+    sunken_temple = "Spell_Shadow_DeathCoil",
+    uldaman = "INV_Misc_Gem_01",
+    blackrock_depths = "Ability_Warrior_Charge",
+    dire_maul = "Spell_Nature_Regeneration",
+    scholomance = "Spell_Shadow_ShadowBolt",
+    stratholme = "Spell_Frost_Frostbolt02",
+    blackrock_spire = "Ability_Warrior_Charge",
+    city_of_dalaran = "Spell_Arcane_Blink",
+    the_drowned_city = "Spell_Frost_Frostbolt02",
+    blackmaw_hold = "Ability_Warrior_BattleShout",
+    alcaz_prison = "INV_Misc_Key_03",
+    excavation_site_wetlands = "INV_Misc_Gem_01",
+    ruins_of_lordaeron = "Spell_Shadow_ShadowBolt",
+    shapers_terrace = "Spell_Nature_HealingTouch",
+    kroldok_stronghold = "Ability_Warrior_Charge",
+    hall_of_thanes = "INV_Misc_Bone_01",
+    onyxia = "INV_Misc_Head_Dragon_01",
+    mc = "Spell_Fire_Fireball02",
+    bwl = "INV_Misc_Head_Dragon_01",
+    zulgurub = "INV_Misc_Bone_01",
+    aq20 = "INV_Misc_Gem_01",
+    aq40 = "INV_Misc_Gem_01",
+    naxx = "Spell_Shadow_DeathCoil",
+    hyjal = "Spell_Fire_Fireball02",
+    barrow = "INV_Misc_Bone_02",
+}
+local DEFAULT_DUNGEON_ICON = "INV_Misc_QuestionMark"
+local DEFAULT_RAID_ICON = "INV_Misc_Head_Dragon_01"
+
+local PANEL_W, PANEL_H = 1024, 600
+local TAB_X, TAB_Y = 14, -58
+local TAB_W, TAB_H, TAB_GAP = 116, 34, 4
+local PAGE_X, PAGE_RIGHT, PAGE_TOP, PAGE_BOTTOM = 140, 34, -58, 12
+local CONTENT_W = 830
+local CARD_W, CARD_H = 158, 196
+local CARD_GAP = 10
+local CARDS_PER_ROW = 5
+local HEADER_H = 28
+
+local pending = nil      -- { seq, expires, instances, order, total, clearByKey }
 local panel
 
 local function Out(text)
@@ -59,6 +139,15 @@ end
 local function Sanitize(field)
     field = tostring(field or "")
     return (field:gsub("|", "/"))
+end
+
+local function Solid(tex)
+    if tex.SetColorTexture then
+        tex:SetColorTexture(1, 1, 1, 1)
+    else
+        tex:SetTexture("Interface\\Buttons\\WHITE8X8")
+    end
+    return tex
 end
 
 local function SelfChannel()
@@ -82,9 +171,12 @@ local function SendQuery()
         Out(L.seqFail)
         return
     end
-    if panel and panel:IsShown() then
-        if panel.status then panel.status:SetText("...") end
+    local p = panel and panel.activePage
+    if p then
+        if p.scroll then p.scroll:SetVerticalScroll(0) end
+        if p.status then p.status:SetText("...") end
     end
+    if panel and panel.UpdatePoints then panel:UpdatePoints() end
 end
 
 local function InstanceData(key)
@@ -121,12 +213,12 @@ local function OnLine(text)
     elseif tag == "E" then
         pending.done = true
         pending.expires = 0
-        if panel and panel:IsShown() then panel:Render() end
+        if panel and panel:IsShown() then panel:RenderActive() end
     elseif tag == "X" then
         pending.disabled = true
         pending.done = true
         pending.expires = 0
-        if panel and panel:IsShown() then panel:Render() end
+        if panel and panel:IsShown() then panel:RenderActive() end
     end
 end
 
@@ -138,13 +230,120 @@ local function OnAddonEvent(_, event, prefix, text)
     end
 end
 
+local function LevelOf(e)
+    local lv = INSTANCE_LEVEL[e.key]
+    if lv then return lv end
+    return (e.inst.kind == 1) and 60 or 59.5
+end
+
+local function EnsureBar(f)
+    f.barIdx = f.barIdx + 1
+    local i = f.barIdx
+    local bar = f.bars[i]
+    if not bar then
+        bar = CreateFrame("Frame", nil, f.content)
+        bar:SetSize(CONTENT_W, HEADER_H)
+        local bg = Solid(bar:CreateTexture(nil, "BACKGROUND"))
+        bg:SetAllPoints(bar)
+        bg:SetVertexColor(0.13, 0.14, 0.19, 0.95)
+        local acc = Solid(bar:CreateTexture(nil, "BORDER"))
+        acc:SetSize(4, HEADER_H)
+        acc:SetPoint("TOPLEFT", bar, "TOPLEFT", 0, 0)
+        bar.accent = acc
+        local name = bar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        name:SetPoint("LEFT", 12, 0)
+        name:SetJustifyH("LEFT")
+        bar.name = name
+        local right = bar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        right:SetPoint("RIGHT", -12, 0)
+        right:SetJustifyH("RIGHT")
+        bar.right = right
+        f.bars[i] = bar
+    end
+    bar:Show()
+    return bar
+end
+
+local function EnsureCard(f)
+    f.cardIdx = f.cardIdx + 1
+    local i = f.cardIdx
+    local c = f.cards[i]
+    if not c then
+        c = CreateFrame("Frame", nil, f.content, "BackdropTemplate")
+        if not c.SetBackdrop then
+            c = CreateFrame("Frame", nil, f.content)
+        end
+        c:SetSize(CARD_W, CARD_H)
+        if c.SetBackdrop then
+            c:SetBackdrop({
+                bgFile = "Interface\\Buttons\\WHITE8X8",
+                edgeFile = "Interface\\Buttons\\WHITE8X8",
+                tile = false, edgeSize = 1,
+            })
+        end
+        c:SetBackdropColor(0.09, 0.09, 0.11, 0.92)
+        c:SetBackdropBorderColor(0.26, 0.26, 0.30, 1)
+
+        -- portrait: a flat icon always (cheap), plus a 3D boss model created lazily only when the card is visible
+        local ring = Solid(c:CreateTexture(nil, "BACKGROUND"))
+        ring:SetSize(100, 100)
+        ring:SetPoint("TOP", c, "TOP", 0, -10)
+        c.ring = ring
+        local icon = c:CreateTexture(nil, "ARTWORK")
+        icon:SetSize(96, 96)
+        icon:SetPoint("CENTER", ring, "CENTER", 0, 0)
+        icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        c.icon = icon
+
+        local name = c:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        name:SetPoint("TOP", c, "TOP", 0, -124)
+        name:SetSize(CARD_W - 10, 28)
+        name:SetJustifyH("CENTER")
+        name:SetJustifyV("TOP")
+        c.name = name
+        local pts = c:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        pts:SetPoint("TOP", c, "TOP", 0, -158)
+        pts:SetWidth(CARD_W - 10)
+        pts:SetJustifyH("CENTER")
+        c.points = pts
+        local status = c:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        status:SetPoint("TOP", c, "TOP", 0, -178)
+        status:SetWidth(CARD_W - 10)
+        status:SetJustifyH("CENTER")
+        c.status = status
+        f.cards[i] = c
+    end
+    c:Show()
+    return c
+end
+
+-- 3D boss model on a card, created only the first time the card is visible in the scroll view.
+-- Loading a PlayerModel's creature model reads the client's M2/texture files, so doing it for all
+-- 200+ cards at once made opening the panel very slow; off-screen cards keep the flat icon only.
+local function EnsureCardModel(card)
+    if card.model then return card.model end
+    if card.modelFailed then return nil end
+    local ok, model = pcall(CreateFrame, "PlayerModel", nil, card)
+    if not ok or not model then
+        card.modelFailed = true
+        return nil
+    end
+    model:SetSize(112, 112)
+    model:SetPoint("TOP", card, "TOP", 0, -6)
+    if model.SetCamera then pcall(model.SetCamera, model, 0) end
+    card.model = model
+    return model
+end
+
 local function EnsurePanel()
     if panel then return panel end
     local f = CreateFrame("Frame", "CollectionPointsFrame", UIParent, "BackdropTemplate")
     if not f.SetBackdrop then
         f = CreateFrame("Frame", "CollectionPointsFrame", UIParent)
     end
-    f:SetSize(560, 460)
+    -- newly created frames are shown by default; start hidden so the first /cps opens the panel
+    f:Hide()
+    f:SetSize(PANEL_W, PANEL_H)
     f:SetPoint("CENTER")
     f:SetFrameStrata("DIALOG")
     if f.SetBackdrop then
@@ -162,103 +361,355 @@ local function EnsurePanel()
     f:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
 
     local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOPLEFT", 20, -18)
-    title:SetText(L.title)
+    title:SetPoint("TOPLEFT", 20, -14)
+    title:SetText(L.windowTitle)
+
+    -- account balance shown once beside the window title, shared by every tab
+    local points = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    points:SetPoint("LEFT", title, "RIGHT", 18, 0)
+    points:SetJustifyH("LEFT")
+    points:SetText(string.format(L.pointsCaption, "—"))
+    f.pointsText = points
+
+    local pointsNote = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    pointsNote:SetPoint("LEFT", points, "RIGHT", 10, 0)
+    pointsNote:SetJustifyH("LEFT")
+    pointsNote:SetTextColor(0.62, 0.62, 0.68)
+    pointsNote:SetText("(" .. L.pointsNote .. ")")
+    f.pointsNoteText = pointsNote
+
+    function f:UpdatePoints()
+        local balance = (pending and pending.total and pending.total.balance) or "?"
+        self.pointsText:SetText(string.format(L.pointsCaption, balance))
+    end
 
     local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", -8, -8)
 
-    local refresh = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    refresh:SetSize(80, 24)
-    refresh:SetPoint("TOPLEFT", 20, -46)
-    refresh:SetText(L.refresh)
-    refresh:SetScript("OnClick", function() SendQuery() end)
+    -- vertical text tabs on the left, outside the page container (like the spellbook tabs)
+    local tabBar = CreateFrame("Frame", nil, f)
+    tabBar:SetPoint("TOPLEFT", TAB_X, TAB_Y)
+    tabBar:SetPoint("BOTTOMRIGHT", TAB_X + TAB_W, PAGE_BOTTOM)
+    f.tabBar = tabBar
+    f.tabs = {}
+    f.activeTab = nil
+    f.activePage = nil
 
-    local status = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    status:SetPoint("TOPLEFT", 112, -52)
-    status:SetWidth(420)
-    status:SetJustifyH("LEFT")
-    f.status = status
+    local pageArea = CreateFrame("Frame", nil, f)
+    pageArea:SetPoint("TOPLEFT", PAGE_X, PAGE_TOP)
+    pageArea:SetPoint("BOTTOMRIGHT", -PAGE_RIGHT, PAGE_BOTTOM)
+    f.pageArea = pageArea
 
-    local scroll = CreateFrame("ScrollFrame", "CollectionPointsScroll", f, "UIPanelScrollFrameTemplate")
-    scroll:SetPoint("TOPLEFT", 16, -78)
-    scroll:SetPoint("BOTTOMRIGHT", -34, 18)
-    local content = CreateFrame("Frame", nil, scroll)
-    content:SetSize(480, 10)
-    scroll:SetScrollChild(content)
-    f.scroll = scroll
-    f.content = content
-    f.lines = {}
+    function f:AddPage(key, caption)
+        local tab = CreateFrame("Button", nil, tabBar)
+        tab:SetSize(TAB_W, TAB_H)
+        tab:SetPoint("TOPLEFT", tabBar, "TOPLEFT", 0, -(#self.tabs) * (TAB_H + TAB_GAP))
 
-    function f:Clear()
-        for _, line in ipairs(self.lines) do line:Hide() end
-        self.lines = {}
-        self.content:SetHeight(10)
+        local bg = Solid(tab:CreateTexture(nil, "BACKGROUND"))
+        bg:SetAllPoints(tab)
+        bg:SetVertexColor(0.09, 0.09, 0.11, 0.55)
+        tab.bg = bg
+
+        local accent = Solid(tab:CreateTexture(nil, "BORDER"))
+        accent:SetSize(4, TAB_H)
+        accent:SetPoint("TOPLEFT", tab, "TOPLEFT", 0, 0)
+        accent:SetVertexColor(0.42, 0.72, 1, 1)
+        tab.accent = accent
+
+        local fs = tab:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        fs:SetPoint("LEFT", 14, 0)
+        fs:SetJustifyH("LEFT")
+        fs:SetText(caption)
+        tab.label = fs
+
+        local page = CreateFrame("Frame", nil, pageArea)
+        page:SetAllPoints(pageArea)
+        page:Hide()
+        self.tabs[#self.tabs + 1] = { key = key, button = tab, page = page }
+        tab:SetScript("OnClick", function() f:SelectTab(key) end)
+        tab:SetScript("OnEnter", function(t)
+            if self.activeTab ~= key then t.bg:SetVertexColor(0.16, 0.16, 0.2, 0.85) end
+        end)
+        tab:SetScript("OnLeave", function(t)
+            if self.activeTab ~= key then t.bg:SetVertexColor(0.09, 0.09, 0.11, 0.55) end
+        end)
+        return page
     end
 
-    function f:AddLine(text, color, indent)
-        local idx = #self.lines + 1
-        local line = self.content._pool and self.content._pool[idx]
-        if not line then
-            line = self.content:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            line:SetJustifyH("LEFT")
-            line:SetWidth(460)
-            self.content._pool = self.content._pool or {}
-            self.content._pool[idx] = line
+    function f:SelectTab(key)
+        local active = nil
+        for _, t in ipairs(self.tabs) do
+            local on = (t.key == key)
+            t.page:SetShown(on)
+            if on then
+                t.button.bg:SetVertexColor(0.13, 0.14, 0.19, 0.95)
+                t.button.accent:SetVertexColor(1, 0.82, 0.2, 1)
+                t.button.label:SetTextColor(1, 1, 1)
+                active = t
+            else
+                t.button.bg:SetVertexColor(0.09, 0.09, 0.11, 0.55)
+                t.button.accent:SetVertexColor(0.35, 0.35, 0.4, 0.6)
+                t.button.label:SetTextColor(0.72, 0.72, 0.78)
+            end
         end
-        line:ClearAllPoints()
-        line:SetPoint("TOPLEFT", 6 + (indent or 0), -((idx - 1) * 18))
-        line:SetText(text)
-        if color then line:SetTextColor(color[1], color[2], color[3]) else line:SetTextColor(1, 1, 1) end
-        line:Show()
-        self.lines[idx] = line
-        self.content:SetHeight(math.max(10, idx * 18 + 8))
+        self.activeTab = key
+        self.activePage = active and active.page or nil
+        self:RenderActive()
     end
 
-    function f:Render()
-        self:Clear()
-        local now = GetTime and GetTime() or 0
-        if not pending then
-            self.status:SetText(L.noData)
-            return
+    function f:RenderActive()
+        local p = self.activePage
+        if p and p.Render then p:Render() end
+    end
+
+    -- ----------------------------------------------------------------------------
+    -- Boss pages: 5-player dungeon bosses (kind 0) and raid bosses (kind 1)
+    -- ----------------------------------------------------------------------------
+    local function CreateBossPage(key, caption, kind)
+        local page = f:AddPage(key, caption)
+        page.kind = kind
+
+        local refresh = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
+        refresh:SetSize(76, 22)
+        refresh:SetPoint("TOPRIGHT", page, "TOPRIGHT", 0, 0)
+        refresh:SetText(L.refresh)
+        refresh:SetScript("OnClick", function() SendQuery() end)
+
+        local progress = page:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        progress:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -4)
+        progress:SetWidth(190)
+        progress:SetJustifyH("LEFT")
+        progress:SetTextColor(1, 0.82, 0.2)
+        page.progress = progress
+
+        local status = page:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        status:SetPoint("TOPLEFT", page, "TOPLEFT", 196, -5)
+        status:SetWidth(CONTENT_W - 196 - 86)
+        status:SetJustifyH("LEFT")
+        page.status = status
+
+        -- dark backdrop behind the scrolling area
+        local bg = Solid(page:CreateTexture(nil, "BACKGROUND"))
+        bg:SetPoint("TOPLEFT", page, "TOPLEFT", -4, -30)
+        bg:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", 16, 0)
+        bg:SetVertexColor(0.03, 0.03, 0.04, 0.75)
+        page.scrollBg = bg
+
+        local scroll = CreateFrame("ScrollFrame", "CollectionPointsScroll_" .. key, page, "UIPanelScrollFrameTemplate")
+        scroll:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -34)
+        scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", 0, 0)
+        local content = CreateFrame("Frame", nil, scroll)
+        content:SetSize(CONTENT_W, 20)
+        scroll:SetScrollChild(content)
+        page.scroll = scroll
+        page.content = content
+        page.cards = {}
+        page.bars = {}
+        page.cardIdx = 0
+        page.barIdx = 0
+
+        local function ScrollBy(delta)
+            local max = scroll:GetVerticalScrollRange() or 0
+            local v = (scroll:GetVerticalScroll() or 0) - delta * 72
+            if v < 0 then v = 0 end
+            if v > max then v = max end
+            scroll:SetVerticalScroll(v)
         end
-        if pending.disabled then
-            self.status:SetText(L.disabled)
-            return
+        page:EnableMouseWheel(true)
+        page:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+        scroll:EnableMouseWheel(true)
+        scroll:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+        scroll:SetScript("OnVerticalScroll", function(self) page:UpdateModels() end)
+        content:EnableMouseWheel(true)
+        content:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+
+        function page:Clear()
+            for i = 1, #self.cards do self.cards[i]:Hide() end
+            for i = 1, #self.bars do self.bars[i]:Hide() end
+            self.cardIdx = 0
+            self.barIdx = 0
+            self.content:SetHeight(20)
         end
-        if not pending.done then
-            if pending.expires > 0 and now > pending.expires then
-                pending = nil
-                self.status:SetText(L.timeout)
+
+        function page:Render()
+            self:Clear()
+            local now = GetTime and GetTime() or 0
+            if not pending then
+                panel:UpdatePoints()
+                panel:UpdateProgress(self.kind)
+                self.status:SetText(L.noData)
                 return
             end
-            self.status:SetText("...")
-            return
+            panel:UpdatePoints()
+            panel:UpdateProgress(self.kind)
+            if pending.disabled then
+                self.status:SetText(L.disabled)
+                return
+            end
+            if not pending.done then
+                if pending.expires > 0 and now > pending.expires then
+                    pending = nil
+                    panel:UpdatePoints()
+                    panel:UpdateProgress(self.kind)
+                    self.status:SetText(L.timeout)
+                    return
+                end
+                self.status:SetText("...")
+                return
+            end
+            self.status:SetText("")
+
+            -- sort by instance level low -> high (server order kept among equal levels)
+            local list = {}
+            for idx, key in ipairs(pending.order) do
+                local inst = pending.instances[key]
+                if inst and inst.kind == self.kind then
+                    list[#list + 1] = { key = key, inst = inst, idx = idx }
+                end
+            end
+            table.sort(list, function(a, b)
+                local la, lb = LevelOf(a), LevelOf(b)
+                if la ~= lb then return la < lb end
+                return a.idx < b.idx
+            end)
+
+            local cur = 0
+            for _, e in ipairs(list) do
+                local inst = e.inst
+                local isRaid = (inst.kind == 1)
+                local tag = isRaid and L.raid or L.dungeon
+                local done = 0
+                for _, b in ipairs(inst.bosses) do if b.earned then done = done + 1 end end
+
+                local bar = EnsureBar(self)
+                bar:SetPoint("TOPLEFT", self.content, "TOPLEFT", 0, -cur)
+                bar.name:SetText(inst.name)
+                bar.accent:SetVertexColor(isRaid and 1 or 0.42, isRaid and 0.5 or 0.72, isRaid and 0.2 or 1, 1)
+                local right = tag .. "  " .. string.format("%d/%d", done, #inst.bosses)
+                local clearGreen = false
+                if inst.clearPoints > 0 then
+                    clearGreen = inst.clearEarned
+                    right = right .. "   " .. string.format(L.clear, inst.clearPoints) .. " " .. (clearGreen and L.earnedMark or L.notEarnedMark)
+                    bar.right:SetTextColor(clearGreen and 0.45 or 0.68, clearGreen and 1 or 0.68, clearGreen and 0.5 or 0.72)
+                else
+                    bar.right:SetTextColor(0.68, 0.68, 0.72)
+                end
+                bar.right:SetText(right)
+                cur = cur + HEADER_H + 6
+
+                local iconName = INSTANCE_ICON[e.key] or (isRaid and DEFAULT_RAID_ICON or DEFAULT_DUNGEON_ICON)
+                local iconTex = "Interface\\Icons\\" .. iconName
+                for bi, boss in ipairs(inst.bosses) do
+                    local col = (bi - 1) % CARDS_PER_ROW
+                    local row = math.floor((bi - 1) / CARDS_PER_ROW)
+                    local card = EnsureCard(self)
+                    card.topOffset = cur + row * (CARD_H + CARD_GAP)
+                    card:SetPoint("TOPLEFT", self.content, "TOPLEFT", col * (CARD_W + CARD_GAP), -card.topOffset)
+                    card.bossEntry = tonumber(boss.entry) or 0
+                    card.earned = boss.earned
+                    card.iconTex = iconTex
+                    card.icon:SetTexture(iconTex)
+                    card.icon:SetDesaturated(not boss.earned)
+                    card.icon:Show()
+                    card.ring:Show()
+                    card.ring:SetVertexColor(0.32, boss.earned and 0.9 or 0.32, boss.earned and 0.42 or 0.36, 1)
+                    if card.model then
+                        card.model:Hide()
+                    end
+                    card.modelShown = false
+                    card.name:SetText(boss.name)
+                    card.points:SetText(string.format(L.pts, boss.points))
+                    card.points:SetTextColor(1, 0.82, 0.2)
+                    card.status:SetText(boss.earned and L.earnedMark or L.notEarnedMark)
+                    if boss.earned then
+                        card.name:SetTextColor(1, 1, 1)
+                        card.status:SetTextColor(0.42, 1, 0.48)
+                        if card.SetBackdropBorderColor then card:SetBackdropBorderColor(0.26, 0.72, 0.36, 1) end
+                        if card.SetBackdropColor then card:SetBackdropColor(0.07, 0.13, 0.09, 0.92) end
+                    else
+                        card.name:SetTextColor(0.78, 0.78, 0.82)
+                        card.status:SetTextColor(0.6, 0.6, 0.65)
+                        if card.SetBackdropBorderColor then card:SetBackdropBorderColor(0.26, 0.26, 0.30, 1) end
+                        if card.SetBackdropColor then card:SetBackdropColor(0.09, 0.09, 0.11, 0.92) end
+                    end
+                end
+                local rows = math.ceil(#inst.bosses / CARDS_PER_ROW)
+                cur = cur + rows * (CARD_H + CARD_GAP) + 6
+            end
+            self.content:SetHeight(math.max(cur + 4, 20))
+            self:UpdateModels()
         end
-        self.status:SetText(string.format(L.balance, pending.total.balance) .. "  |  " .. string.format(L.earned, pending.total.earned))
-        for _, key in ipairs(pending.order) do
-            local inst = pending.instances[key]
-            local tag = (inst.kind == 1) and L.raid or L.dungeon
-            local done, total = 0, #inst.bosses
-            for _, b in ipairs(inst.bosses) do if b.earned then done = done + 1 end end
-            self:AddLine(string.format(L.header, tag, inst.name, done, total), { 1, 0.82, 0.2 })
-            if inst.clearPoints > 0 then
-                self:AddLine("  " .. string.format(L.clear, inst.clearPoints, inst.clearEarned and L.earnedMark or L.notEarnedMark),
-                    inst.clearEarned and { 0.3, 1, 0.3 } or { 0.65, 0.65, 0.65 }, 8)
+
+        -- only cards inside the visible scroll window (+ a small buffer) get a 3D model loaded
+        function page:UpdateModels()
+            if not self.scroll or not self.cards then return end
+            local viewH = self.scroll:GetHeight() or 400
+            local top = self.scroll:GetVerticalScroll() or 0
+            local buf = 300
+            local lo = top - buf
+            local hi = top + viewH + buf
+            for i = 1, self.cardIdx do
+                local card = self.cards[i]
+                local ctop = card.topOffset or -1
+                local visible = ctop >= lo and (ctop + CARD_H) <= hi
+                if visible then
+                    local model = EnsureCardModel(card)
+                    if model then
+                        if card.modelEntry ~= card.bossEntry then
+                            card.modelEntry = card.bossEntry
+                            pcall(model.SetCreature, model, card.bossEntry)
+                            if model.SetCamera then pcall(model.SetCamera, model, 0) end
+                        end
+                        pcall(model.SetAlpha, model, card.earned and 1 or 0.45)
+                        if not card.modelShown then
+                            model:Show()
+                            card.icon:Hide()
+                            card.ring:Hide()
+                            card.modelShown = true
+                        end
+                    end
+                elseif card.modelShown and card.model then
+                    card.model:Hide()
+                    card.modelShown = false
+                    card.icon:Show()
+                    card.ring:Show()
+                end
             end
-            for _, b in ipairs(inst.bosses) do
-                self:AddLine(string.format(L.bossLine, b.name, b.points, b.earned and L.earnedMark or L.notEarnedMark),
-                    b.earned and { 0.3, 1, 0.3 } or { 0.65, 0.65, 0.65 }, 14)
+        end
+
+        return page
+    end
+
+    -- progress for the given kind: killed / total bosses (raids follow the current reset period)
+    function f:UpdateProgress(kind)
+        local done, total = 0, 0
+        if pending and pending.done then
+            for _, key in ipairs(pending.order) do
+                local inst = pending.instances[key]
+                if inst and inst.kind == kind then
+                    for _, b in ipairs(inst.bosses) do
+                        total = total + 1
+                        if b.earned then done = done + 1 end
+                    end
+                end
             end
-            self:AddLine(" ", nil)
+        end
+        for _, t in ipairs(self.tabs) do
+            if t.page.kind == kind and t.page.progress then
+                t.page.progress:SetText(string.format(L.progress, done, total))
+            end
         end
     end
 
+    f.dungeonPage = CreateBossPage("dungeonboss", L.tabDungeonBoss, 0)
+    f.raidPage = CreateBossPage("raidboss", L.tabRaidBoss, 1)
+
     f:SetScript("OnShow", function(self)
+        self:SelectTab(self.activeTab or "dungeonboss")
         if not pending or pending.done or (pending.expires > 0 and (GetTime and GetTime() or 0) > pending.expires) then
             SendQuery()
         else
-            self:Render()
+            self:RenderActive()
         end
     end)
 
@@ -270,7 +721,7 @@ local function EnsurePanel()
     tick:SetScript("OnUpdate", function()
         if pending and not pending.done and pending.expires > 0 and (GetTime and GetTime() or 0) > pending.expires then
             pending = nil
-            if panel and panel:IsShown() then panel:Render() end
+            if panel and panel:IsShown() then panel:RenderActive() end
         end
     end)
 
@@ -278,9 +729,176 @@ local function EnsurePanel()
     return f
 end
 
+-- ----------------------------------------------------------------------------
+-- Minimap button: a round icon on the minimap ring like LibDBIcon / BigFoot's own icon.
+-- It is parented to UIParent (not Minimap) on purpose: BigFoot's MBB ("大脚" button bag) scans the
+-- children of Minimap and would otherwise collect this button into its panel.
+-- Default position: bottom-left (south-west). Click toggles the panel, drag moves it around the ring.
+-- ----------------------------------------------------------------------------
+local minimapButton = nil
+local MINIMAP_BUTTON_SIZE = 31
+local MINIMAP_BUTTON_RADIUS = 5       -- same radius LibDBIcon uses, so it lines up with BigFoot's icon
+local MINIMAP_BUTTON_ICON = "Interface\\Icons\\INV_Misc_Coin_02"
+local MINIMAP_BUTTON_DEFAULT_POS = 225   -- degrees, 0 = east, counter-clockwise; 225 = south-west
+
+local MINIMAP_SHAPES = {
+    ["ROUND"] = { true, true, true, true },
+    ["SQUARE"] = { false, false, false, false },
+    ["CORNER-TOPLEFT"] = { false, false, false, true },
+    ["CORNER-TOPRIGHT"] = { false, false, true, false },
+    ["CORNER-BOTTOMLEFT"] = { false, true, false, false },
+    ["CORNER-BOTTOMRIGHT"] = { true, false, false, false },
+    ["SIDE-LEFT"] = { false, true, false, true },
+    ["SIDE-RIGHT"] = { true, false, true, false },
+    ["SIDE-TOP"] = { false, false, true, true },
+    ["SIDE-BOTTOM"] = { true, true, false, false },
+    ["TRICORNER-TOPLEFT"] = { false, true, true, true },
+    ["TRICORNER-TOPRIGHT"] = { true, false, true, true },
+    ["TRICORNER-BOTTOMLEFT"] = { true, true, false, true },
+    ["TRICORNER-BOTTOMRIGHT"] = { true, true, true, false },
+}
+
+local function TogglePanel()
+    local f = EnsurePanel()
+    if f:IsShown() then f:Hide() else f:Show() end
+end
+
+local function GetMinimapButtonPos()
+    return CollectionPointsDB and CollectionPointsDB.minimapPos or MINIMAP_BUTTON_DEFAULT_POS
+end
+
+local function UpdateMinimapButtonPosition(button, position)
+    local angle = math.rad(position or MINIMAP_BUTTON_DEFAULT_POS)
+    local x, y, q = math.cos(angle), math.sin(angle), 1
+    if x < 0 then q = q + 1 end
+    if y > 0 then q = q + 2 end
+    local shape = (GetMinimapShape and GetMinimapShape()) or "ROUND"
+    local quad = MINIMAP_SHAPES[shape] or MINIMAP_SHAPES["ROUND"]
+    local w = (Minimap:GetWidth() / 2) + MINIMAP_BUTTON_RADIUS
+    local h = (Minimap:GetHeight() / 2) + MINIMAP_BUTTON_RADIUS
+    if quad[q] then
+        x, y = x * w, y * h
+    else
+        local diagW, diagH = math.sqrt(2 * w * w) - 10, math.sqrt(2 * h * h) - 10
+        x = math.max(-w, math.min(x * diagW, w))
+        y = math.max(-h, math.min(y * diagH, h))
+    end
+    button:ClearAllPoints()
+    button:SetPoint("CENTER", Minimap, "CENTER", x, y)
+end
+
+local function EnsureMinimapButton()
+    if minimapButton then return minimapButton end
+    if not Minimap then return nil end
+
+    -- parent is UIParent so BigFoot's MBB button bag (which scans Minimap's children) leaves it alone
+    local btn = CreateFrame("Button", "CollectionPointsMinimapButton", UIParent)
+    btn:SetSize(MINIMAP_BUTTON_SIZE, MINIMAP_BUTTON_SIZE)
+    btn:SetFrameStrata("MEDIUM")
+    local mmLevel = Minimap:GetFrameLevel() or 0
+    btn:SetFrameLevel(math.max(mmLevel, (UIParent:GetFrameLevel() or 0)) + 8)
+    btn:SetClampedToScreen(true)
+
+    -- round border, dark background and icon placement copied from LibDBIcon-1.0 (BigFoot's icon look)
+    local border = btn:CreateTexture(nil, "OVERLAY")
+    border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+    border:SetSize(53, 53)
+    border:SetPoint("TOPLEFT", 0, 0)
+    btn.border = border
+
+    local bg = btn:CreateTexture(nil, "BACKGROUND")
+    bg:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
+    bg:SetSize(20, 20)
+    bg:SetPoint("TOPLEFT", 7, -5)
+    btn.bg = bg
+
+    local icon = btn:CreateTexture(nil, "ARTWORK")
+    icon:SetTexture(MINIMAP_BUTTON_ICON)
+    icon:SetSize(17, 17)
+    icon:SetPoint("TOPLEFT", 7, -6)
+    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    btn.icon = icon
+
+    btn:SetMovable(true)
+    btn:EnableMouse(true)
+    btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    btn:RegisterForDrag("LeftButton")
+    btn:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight", "ADD")
+
+    local function DragUpdate()
+        local mx, my = Minimap:GetCenter()
+        local px, py = GetCursorPosition()
+        local scale = Minimap:GetEffectiveScale()
+        px, py = px / scale, py / scale
+        local pos = math.deg(math.atan2(py - my, px - mx)) % 360
+        CollectionPointsDB = CollectionPointsDB or {}
+        CollectionPointsDB.minimapPos = pos
+        UpdateMinimapButtonPosition(btn, pos)
+    end
+    btn:SetScript("OnDragStart", function(self)
+        self:SetScript("OnUpdate", DragUpdate)
+    end)
+    btn:SetScript("OnDragStop", function(self)
+        self:SetScript("OnUpdate", nil)
+        UpdateMinimapButtonPosition(self, GetMinimapButtonPos())
+    end)
+    btn:SetScript("OnClick", function(self, button)
+        if button == "LeftButton" then
+            TogglePanel()
+        end
+    end)
+
+    btn:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+        GameTooltip:ClearLines()
+        GameTooltip:AddLine(L.minimapTip, 1, 0.82, 0.2)
+        GameTooltip:AddLine(L.minimapHint, 1, 1, 1)
+        GameTooltip:Show()
+    end)
+    btn:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+    end)
+
+    UpdateMinimapButtonPosition(btn, GetMinimapButtonPos())
+    minimapButton = btn
+    return btn
+end
+
+-- test /cpscp <degrees>: move the minimap button, /cpscp reset: back to the south-west default
+SLASH_COLLECTIONPOINTSCP1 = "/cpscp"
+SlashCmdList["COLLECTIONPOINTSCP"] = function(msg)
+    msg = (msg or ""):lower():match("^%s*(.-)%s*$")
+    local btn = EnsureMinimapButton()
+    if not btn then return end
+    if msg == "reset" then
+        CollectionPointsDB = CollectionPointsDB or {}
+        CollectionPointsDB.minimapPos = MINIMAP_BUTTON_DEFAULT_POS
+    else
+        local v = tonumber(msg)
+        if not v then
+            print("CollectionPoints: /cpscp <0-359> or /cpscp reset")
+            return
+        end
+        CollectionPointsDB = CollectionPointsDB or {}
+        CollectionPointsDB.minimapPos = v % 360
+    end
+    UpdateMinimapButtonPosition(btn, GetMinimapButtonPos())
+end
+
 SLASH_COLLECTIONPOINTS1 = "/cps"
 SLASH_COLLECTIONPOINTS2 = "/collectionpoints"
 SlashCmdList["COLLECTIONPOINTS"] = function(msg)
-    local f = EnsurePanel()
-    if f:IsShown() then f:Hide() else f:Show() end
+    TogglePanel()
+end
+
+-- create the button when the add-on loads (Minimap must exist; it does by PLAYER_LOGIN)
+if Minimap then
+    EnsureMinimapButton()
+else
+    local init = CreateFrame("Frame")
+    init:RegisterEvent("PLAYER_LOGIN")
+    init:SetScript("OnEvent", function(self)
+        self:UnregisterEvent("PLAYER_LOGIN")
+        EnsureMinimapButton()
+    end)
 end
