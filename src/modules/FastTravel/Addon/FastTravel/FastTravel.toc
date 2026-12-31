@@ -1,0 +1,7 @@
+## Interface: 16001
+## Title: Fast Travel
+## Notes: World map flight point teleport (server module FastTravel)
+## Author: ForeverCore
+## Version: 1.0.0
+
+FastTravel.lua

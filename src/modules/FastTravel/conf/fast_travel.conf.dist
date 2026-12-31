@@ -1,0 +1,26 @@
+###############################################################################
+# FastTravel - world map flight point teleport
+#
+# Players see only the taxi nodes their character has discovered (characters.taximask).
+# Clicking a node on the world map teleports instantly to the flight master's nearby
+# coordinates; the fee equals the exact NPC flight master fare from the nearest
+# flight point to the destination (TaxiPath.db2 via TaxiPathGraph shortest route).
+# If the destination is the nearest flight point itself, the fee is 0.
+#
+# Client add-on: Addon/FastTravel -> Interface/AddOns/FastTravel
+# Add-on message prefix: FTP
+###############################################################################
+
+[worldserver]
+
+# Master switch. With 0 nothing is handled and no destination list is sent.
+FastTravel.Enable = 0
+
+# Seconds between two teleports for the same player (anti-spam).
+FastTravel.CooldownSec = 3
+
+# 1 = teleport is blocked while in combat, dead, on a taxi flight, or while teleporting.
+FastTravel.BlockWhenBusy = 1
+
+# 1 = teleport is blocked inside dungeons, raids, battlegrounds and arenas.
+FastTravel.BlockInInstance = 1

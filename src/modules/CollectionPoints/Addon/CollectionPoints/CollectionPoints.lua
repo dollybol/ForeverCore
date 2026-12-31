@@ -119,15 +119,40 @@ local INSTANCE_ICON = {
 local DEFAULT_DUNGEON_ICON = "INV_Misc_QuestionMark"
 local DEFAULT_RAID_ICON = "INV_Misc_Head_Dragon_01"
 
-local PANEL_W, PANEL_H = 1024, 600
-local TAB_X, TAB_Y = 14, -58
-local TAB_W, TAB_H, TAB_GAP = 116, 34, 4
-local PAGE_X, PAGE_RIGHT, PAGE_TOP, PAGE_BOTTOM = 140, 34, -58, 12
-local CONTENT_W = 830
-local CARD_W, CARD_H = 158, 196
-local CARD_GAP = 10
+-- Layout follows the in-game shop (Blizzard_Shared_StoreUI): portrait window,
+-- left category sidebar (store-category-bg), right inset (StoreInsetFrameTemplate)
+-- with 5 shop-style cards (store-card) per row and a gold three-slice button.
+local PANEL_W, PANEL_H = 996, 620
+local TAB_W, TAB_H, TAB_GAP = 172, 34, 6
+local CONTENT_W = 762
+local CARD_W, CARD_H = 146, 209
+local CARD_GAP = 8
 local CARDS_PER_ROW = 5
 local HEADER_H = 28
+
+local STORE_MAIN = "Interface\\Store\\Store-Main"
+local STORE_TEX = {
+    categoryBg           = { 0.00097656, 0.18261719, 0.46289063, 0.93652344 },
+    category             = { 0.56542969, 0.73730469, 0.41992188, 0.45703125 },
+    categorySelected     = { 0.73535156, 0.90332031, 0.46289063, 0.49609375 },
+    categoryHover        = { 0.00097656, 0.16894531, 0.93847656, 0.97167969 },
+    card                 = { 0.18457031, 0.32714844, 0.64550781, 0.84960938 },
+    cardSelected         = { 0.37011719, 0.50683594, 0.74218750, 0.94042969 },
+    cardHover            = { 0.37011719, 0.50683594, 0.54199219, 0.74023438 },
+    itemIconBorder       = { 0.84375000, 0.92187500, 0.37207031, 0.45117188 },
+    checkmark            = { 0.81347656, 0.83984375, 0.41992188, 0.44628906 },
+    receiptLine          = { 0.50878906, 0.83007813, 0.62597656, 0.62890625 },
+    storeIconSmall       = { 0.97460938, 0.99511719, 0.27148438, 0.29101563 },
+    btnUpLeft            = { 0.30859375, 0.35937500, 0.85156250, 0.88281250 },
+    btnUpMiddle          = { 0.73925781, 0.81152344, 0.41992188, 0.45117188 },
+    btnUpRight           = { 0.98242188, 0.99902344, 0.15917969, 0.19042969 },
+    btnDownLeft          = { 0.31738281, 0.36816406, 0.89160156, 0.92285156 },
+    btnDownMiddle        = { 0.18457031, 0.25683594, 0.93164063, 0.96289063 },
+    btnDownRight         = { 0.98046875, 0.99707031, 0.33300781, 0.36425781 },
+    btnDisabledLeft      = { 0.26464844, 0.31542969, 0.89160156, 0.92285156 },
+    btnDisabledMiddle    = { 0.18457031, 0.25683594, 0.96484375, 0.99609375 },
+    btnDisabledRight     = { 0.98046875, 0.99707031, 0.29980469, 0.33105469 },
+}
 
 local pending = nil      -- { seq, expires, instances, order, total, clearByKey }
 local panel
@@ -148,6 +173,77 @@ local function Solid(tex)
         tex:SetTexture("Interface\\Buttons\\WHITE8X8")
     end
     return tex
+end
+
+local function StoreTex(parent, layer, key, sublevel)
+    local uv = STORE_TEX[key]
+    local tex = parent:CreateTexture(nil, layer, nil, sublevel)
+    tex:SetTexture(STORE_MAIN)
+    tex:SetTexCoord(uv[1], uv[2], uv[3], uv[4])
+    return tex
+end
+
+-- Some font objects used by Blizzard_StoreUI may not be initialized when this add-on builds its UI.
+local function SafeFont(parent, preferred, fallback)
+    local ok, fs = pcall(parent.CreateFontString, parent, nil, "OVERLAY", preferred)
+    if not ok or not fs then
+        fs = parent:CreateFontString(nil, "OVERLAY", fallback)
+    end
+    return fs
+end
+
+-- StoreInsetFrameTemplate lives in Blizzard_StoreUI; fall back to a plain dark inset if it is unavailable.
+local function CreateStoreInset(parent)
+    local ok, frame = pcall(CreateFrame, "Frame", nil, parent, "StoreInsetFrameTemplate")
+    if not ok or not frame then
+        frame = CreateFrame("Frame", nil, parent)
+        local bg = Solid(frame:CreateTexture(nil, "BACKGROUND"))
+        bg:SetAllPoints(frame)
+        bg:SetVertexColor(0.07, 0.06, 0.05, 0.95)
+    end
+    return frame
+end
+
+-- Three-slice gold button using the same Store-Main sprites as StoreButtonTemplate.
+local function MakeStoreButton(parent, text, width, height)
+    local btn = CreateFrame("Button", nil, parent, "BackdropTemplate")
+    btn:SetSize(width, height)
+    local edge = math.floor(height * 0.62)
+    local setParts = function(leftKey, midKey, rightKey)
+        local l, m, r = btn.Left, btn.Middle, btn.Right
+        local a = STORE_TEX[leftKey]
+        l:SetTexCoord(a[1], a[2], a[3], a[4])
+        a = STORE_TEX[midKey]
+        m:SetTexCoord(a[1], a[2], a[3], a[4])
+        a = STORE_TEX[rightKey]
+        r:SetTexCoord(a[1], a[2], a[3], a[4])
+    end
+    btn.Left = btn:CreateTexture(nil, "BACKGROUND")
+    btn.Left:SetSize(edge, height)
+    btn.Left:SetPoint("TOPLEFT")
+    btn.Left:SetPoint("BOTTOMLEFT")
+    btn.Right = btn:CreateTexture(nil, "BACKGROUND")
+    btn.Right:SetSize(edge, height)
+    btn.Right:SetPoint("TOPRIGHT")
+    btn.Right:SetPoint("BOTTOMRIGHT")
+    btn.Middle = btn:CreateTexture(nil, "BACKGROUND")
+    btn.Middle:SetPoint("TOPLEFT", btn.Left, "TOPRIGHT")
+    btn.Middle:SetPoint("BOTTOMRIGHT", btn.Right, "BOTTOMLEFT")
+    setParts("btnUpLeft", "btnUpMiddle", "btnUpRight")
+    pcall(btn.SetNormalFontObject, btn, _G["GameFontNormalMed2"] or "GameFontNormal")
+    pcall(btn.SetHighlightFontObject, btn, _G["GameFontHighlightMed2"] or "GameFontHighlight")
+    pcall(btn.SetDisabledFontObject, btn, _G["GameFontDisableMed2"] or "GameFontDisable")
+    btn:SetText(text)
+    btn:SetHighlightTexture("Interface\\Buttons\\UI-Panel-Button-Highlight", "ADD")
+    btn:SetScript("OnMouseDown", function(self)
+        if self:IsEnabled() then setParts("btnDownLeft", "btnDownMiddle", "btnDownRight") end
+    end)
+    btn:SetScript("OnMouseUp", function(self)
+        if self:IsEnabled() then setParts("btnUpLeft", "btnUpMiddle", "btnUpRight") end
+    end)
+    btn:SetScript("OnEnable", function() setParts("btnUpLeft", "btnUpMiddle", "btnUpRight") end)
+    btn:SetScript("OnDisable", function() setParts("btnDisabledLeft", "btnDisabledMiddle", "btnDisabledRight") end)
+    return btn
 end
 
 local function SelfChannel()
@@ -245,17 +341,17 @@ local function EnsureBar(f)
         bar:SetSize(CONTENT_W, HEADER_H)
         local bg = Solid(bar:CreateTexture(nil, "BACKGROUND"))
         bg:SetAllPoints(bar)
-        bg:SetVertexColor(0.13, 0.14, 0.19, 0.95)
-        local acc = Solid(bar:CreateTexture(nil, "BORDER"))
-        acc:SetSize(4, HEADER_H)
-        acc:SetPoint("TOPLEFT", bar, "TOPLEFT", 0, 0)
-        bar.accent = acc
-        local name = bar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-        name:SetPoint("LEFT", 12, 0)
+        bg:SetVertexColor(0.10, 0.08, 0.06, 0.65)
+        local line = StoreTex(bar, "BORDER", "receiptLine", -1)
+        line:SetHeight(3)
+        line:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, 0)
+        line:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, 0)
+        local name = SafeFont(bar, "GameFontNormalMed2", "GameFontNormal")
+        name:SetPoint("LEFT", 10, 0)
         name:SetJustifyH("LEFT")
         bar.name = name
-        local right = bar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        right:SetPoint("RIGHT", -12, 0)
+        local right = SafeFont(bar, "GameFontHighlightSmall2", "GameFontHighlightSmall")
+        right:SetPoint("RIGHT", -10, 0)
         right:SetJustifyH("RIGHT")
         bar.right = right
         f.bars[i] = bar
@@ -269,48 +365,66 @@ local function EnsureCard(f)
     local i = f.cardIdx
     local c = f.cards[i]
     if not c then
-        c = CreateFrame("Frame", nil, f.content, "BackdropTemplate")
-        if not c.SetBackdrop then
-            c = CreateFrame("Frame", nil, f.content)
-        end
+        c = CreateFrame("Frame", nil, f.content)
         c:SetSize(CARD_W, CARD_H)
-        if c.SetBackdrop then
-            c:SetBackdrop({
-                bgFile = "Interface\\Buttons\\WHITE8X8",
-                edgeFile = "Interface\\Buttons\\WHITE8X8",
-                tile = false, edgeSize = 1,
-            })
-        end
-        c:SetBackdropColor(0.09, 0.09, 0.11, 0.92)
-        c:SetBackdropBorderColor(0.26, 0.26, 0.30, 1)
 
-        -- portrait: a flat icon always (cheap), plus a 3D boss model created lazily only when the card is visible
-        local ring = Solid(c:CreateTexture(nil, "BACKGROUND"))
-        ring:SetSize(100, 100)
-        ring:SetPoint("TOP", c, "TOP", 0, -10)
-        c.ring = ring
+        local cardBg = StoreTex(c, "BACKGROUND", "card")
+        cardBg:SetAllPoints(c)
+
+        -- icon (flat by default) and gold frame shared by the lazy 3D boss model
         local icon = c:CreateTexture(nil, "ARTWORK")
-        icon:SetSize(96, 96)
-        icon:SetPoint("CENTER", ring, "CENTER", 0, 0)
+        icon:SetSize(88, 88)
+        icon:SetPoint("TOP", c, "TOP", 0, -14)
         icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
         c.icon = icon
+        local border = StoreTex(c, "ARTWORK", "itemIconBorder", 1)
+        border:SetSize(104, 104)
+        border:SetPoint("CENTER", icon, "CENTER", 0, 0)
+        c.border = border
 
-        local name = c:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        name:SetPoint("TOP", c, "TOP", 0, -124)
-        name:SetSize(CARD_W - 10, 28)
+        local check = StoreTex(c, "OVERLAY", "checkmark", 1)
+        check:SetSize(24, 24)
+        check:SetPoint("TOPRIGHT", c, "TOPRIGHT", -8, -8)
+        check:Hide()
+        c.check = check
+
+        local selected = StoreTex(c, "ARTWORK", "cardSelected", 1)
+        selected:SetAllPoints(c)
+        selected:SetBlendMode("ADD")
+        selected:Hide()
+        c.selected = selected
+
+        local hover = StoreTex(c, "ARTWORK", "cardHover", 2)
+        hover:SetAllPoints(c)
+        hover:SetBlendMode("ADD")
+        hover:Hide()
+        c.hover = hover
+
+        local dark = Solid(c:CreateTexture(nil, "ARTWORK", nil, 2))
+        dark:SetAllPoints(c)
+        dark:SetVertexColor(0, 0, 0, 0.45)
+        dark:Hide()
+        c.dark = dark
+
+        local name = SafeFont(c, "GameFontNormalMed3", "GameFontNormalSmall")
+        name:SetPoint("TOP", c, "TOP", 0, -122)
+        name:SetSize(CARD_W - 12, 30)
         name:SetJustifyH("CENTER")
         name:SetJustifyV("TOP")
         c.name = name
-        local pts = c:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        local pts = SafeFont(c, "GameFontNormalMed2", "GameFontNormalSmall")
         pts:SetPoint("TOP", c, "TOP", 0, -158)
-        pts:SetWidth(CARD_W - 10)
+        pts:SetWidth(CARD_W - 12)
         pts:SetJustifyH("CENTER")
         c.points = pts
-        local status = c:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        status:SetPoint("TOP", c, "TOP", 0, -178)
-        status:SetWidth(CARD_W - 10)
+        local status = SafeFont(c, "GameFontNormalSmall2", "GameFontNormalSmall")
+        status:SetPoint("TOP", c, "TOP", 0, -180)
+        status:SetWidth(CARD_W - 12)
         status:SetJustifyH("CENTER")
         c.status = status
+
+        c:SetScript("OnEnter", function(self) self.hover:Show() end)
+        c:SetScript("OnLeave", function(self) self.hover:Hide() end)
         f.cards[i] = c
     end
     c:Show()
@@ -328,8 +442,8 @@ local function EnsureCardModel(card)
         card.modelFailed = true
         return nil
     end
-    model:SetSize(112, 112)
-    model:SetPoint("TOP", card, "TOP", 0, -6)
+    model:SetSize(100, 100)
+    model:SetPoint("CENTER", card.icon, "CENTER", 0, 0)
     if model.SetCamera then pcall(model.SetCamera, model, 0) end
     card.model = model
     return model
@@ -337,44 +451,86 @@ end
 
 local function EnsurePanel()
     if panel then return panel end
-    local f = CreateFrame("Frame", "CollectionPointsFrame", UIParent, "BackdropTemplate")
-    if not f.SetBackdrop then
-        f = CreateFrame("Frame", "CollectionPointsFrame", UIParent)
+    -- Prefer the exact shop portrait window; fall back to a standard dialog frame if its template is unavailable.
+    local okWin, f = pcall(CreateFrame, "Frame", nil, UIParent, "PortraitFrameTemplateNoCloseButton")
+    if not okWin or not f then
+        f = CreateFrame("Frame", "CollectionPointsFrame", UIParent, "BackdropTemplate")
+        if f.SetBackdrop then
+            f:SetBackdrop({
+                bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+                edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+                tile = true, tileSize = 32, edgeSize = 32,
+                insets = { left = 8, right = 8, top = 8, bottom = 8 },
+            })
+        end
     end
     -- newly created frames are shown by default; start hidden so the first /cps opens the panel
     f:Hide()
+    -- Register with Escape / "close all windows" like bags and other panels.
+    _G.CollectionPointsFrame = f
+    if UISpecialFrames then
+        local registered = false
+        for _, name in ipairs(UISpecialFrames) do
+            if name == "CollectionPointsFrame" then registered = true; break end
+        end
+        if not registered then table.insert(UISpecialFrames, "CollectionPointsFrame") end
+    end
     f:SetSize(PANEL_W, PANEL_H)
     f:SetPoint("CENTER")
-    f:SetFrameStrata("DIALOG")
-    if f.SetBackdrop then
-        f:SetBackdrop({
-            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-            tile = true, tileSize = 32, edgeSize = 32,
-            insets = { left = 8, right = 8, top = 8, bottom = 8 },
-        })
-    end
+    f:SetFrameStrata("FULLSCREEN_DIALOG")
     f:EnableMouse(true)
     f:SetMovable(true)
     f:RegisterForDrag("LeftButton")
     f:SetScript("OnDragStart", function(self) self:StartMoving() end)
     f:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
 
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOPLEFT", 20, -14)
-    title:SetText(L.windowTitle)
+    -- PortraitFrameMixin in this client exposes SetTitle / SetPortraitToAsset;
+    -- the title fontstring lives in TitleContainer.TitleText and the portrait in PortraitContainer.portrait.
+    if f.SetTitle then
+        f:SetTitle(L.windowTitle)
+    elseif f.TitleContainer and f.TitleContainer.TitleText then
+        f.TitleContainer.TitleText:SetText(L.windowTitle)
+    elseif f.TitleText then
+        f.TitleText:SetText(L.windowTitle)
+    else
+        local titleFrame = SafeFont(f, "GameFontNormalLarge", "GameFontNormal")
+        titleFrame:SetPoint("TOP", 0, -12)
+        titleFrame:SetText(L.windowTitle)
+    end
+    if f.SetPortraitToAsset then
+        f:SetPortraitToAsset("Interface\\Icons\\INV_Misc_Coin_02")
+    elseif f.PortraitContainer and f.PortraitContainer.portrait then
+        f.PortraitContainer.portrait:SetTexture("Interface\\Icons\\INV_Misc_Coin_02")
+    elseif f.Portrait then
+        f.Portrait:SetTexture("Interface\\Icons\\INV_Misc_Coin_02")
+    end
 
-    -- account balance shown once beside the window title, shared by every tab
-    local points = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    points:SetPoint("LEFT", title, "RIGHT", 18, 0)
+    local okClose, close = pcall(CreateFrame, "Button", nil, f, "UIPanelCloseButtonNoScripts")
+    if not okClose or not close then close = CreateFrame("Button", nil, f, "UIPanelCloseButton") end
+    close:SetPoint("TOPRIGHT", 1, 0)
+    close:SetScript("OnClick", function() f:Hide() end)
+
+    -- left category sidebar (same insets and artwork as StoreFrame)
+    local leftInset = CreateStoreInset(f)
+    leftInset:SetSize(192, 496)
+    leftInset:SetPoint("TOPLEFT", 4, -40)
+    leftInset:SetPoint("BOTTOMLEFT", 4, 6)
+    local leftDisplay = CreateFrame("Frame", nil, f)
+    leftDisplay:SetPoint("TOPLEFT", leftInset, "TOPLEFT", 3, -3)
+    leftDisplay:SetPoint("BOTTOMRIGHT", leftInset, "BOTTOMRIGHT", -3, 3)
+    local leftBg = StoreTex(leftDisplay, "BACKGROUND", "categoryBg")
+    leftBg:SetAllPoints(leftDisplay)
+
+    -- account balance below the title bar on the left, inside leftDisplay so the inset does not cover it
+    local points = SafeFont(leftDisplay, "GameFontNormalLarge2", "GameFontNormalLarge")
+    points:SetPoint("TOPLEFT", leftDisplay, "TOPLEFT", 10, -10)
     points:SetJustifyH("LEFT")
     points:SetText(string.format(L.pointsCaption, "—"))
     f.pointsText = points
 
-    local pointsNote = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    pointsNote:SetPoint("LEFT", points, "RIGHT", 10, 0)
+    local pointsNote = SafeFont(leftDisplay, "GameFontHighlightSmall2", "GameFontNormalSmall")
+    pointsNote:SetPoint("TOPLEFT", leftDisplay, "TOPLEFT", 10, -32)
     pointsNote:SetJustifyH("LEFT")
-    pointsNote:SetTextColor(0.62, 0.62, 0.68)
     pointsNote:SetText("(" .. L.pointsNote .. ")")
     f.pointsNoteText = pointsNote
 
@@ -383,21 +539,33 @@ local function EnsurePanel()
         self.pointsText:SetText(string.format(L.pointsCaption, balance))
     end
 
-    local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
-    close:SetPoint("TOPRIGHT", -8, -8)
+    local rightInset = CreateStoreInset(f)
+    rightInset:SetPoint("TOPRIGHT", -6, -40)
+    rightInset:SetPoint("BOTTOMLEFT", leftInset, "BOTTOMRIGHT", 2, 0)
+    local rightDisplay = CreateFrame("Frame", nil, rightInset)
+    rightDisplay:SetPoint("TOPLEFT", 3, -3)
+    rightDisplay:SetPoint("BOTTOMRIGHT", -3, 3)
 
-    -- vertical text tabs on the left, outside the page container (like the spellbook tabs)
-    local tabBar = CreateFrame("Frame", nil, f)
-    tabBar:SetPoint("TOPLEFT", TAB_X, TAB_Y)
-    tabBar:SetPoint("BOTTOMRIGHT", TAB_X + TAB_W, PAGE_BOTTOM)
+    local tabBar = CreateFrame("Frame", nil, leftDisplay)
+    tabBar:SetPoint("TOPLEFT", leftBg, "TOPLEFT", 5, -58)
+    tabBar:SetPoint("BOTTOMRIGHT", leftBg, "BOTTOMRIGHT", -5, 8)
     f.tabBar = tabBar
     f.tabs = {}
     f.activeTab = nil
     f.activePage = nil
 
-    local pageArea = CreateFrame("Frame", nil, f)
-    pageArea:SetPoint("TOPLEFT", PAGE_X, PAGE_TOP)
-    pageArea:SetPoint("BOTTOMRIGHT", -PAGE_RIGHT, PAGE_BOTTOM)
+    -- bottom shop-style footer: note on the left, gold refresh button on the right
+    local footerNote = SafeFont(rightDisplay, "GameFontHighlightSmall2", "GameFontNormalSmall")
+    footerNote:SetPoint("BOTTOMLEFT", 8, 12)
+    footerNote:SetText("(" .. L.pointsNote .. ")")
+    local refresh = MakeStoreButton(rightDisplay, L.refresh, 140, 30)
+    refresh:SetPoint("BOTTOM", rightInset, "BOTTOM", 0, 20)
+    refresh:SetScript("OnClick", function() SendQuery() end)
+    f.refreshButton = refresh
+
+    local pageArea = CreateFrame("Frame", nil, rightDisplay)
+    pageArea:SetPoint("TOPLEFT", rightDisplay, "TOPLEFT", 0, 0)
+    pageArea:SetPoint("BOTTOMRIGHT", rightDisplay, "BOTTOMRIGHT", 0, 56)
     f.pageArea = pageArea
 
     function f:AddPage(key, caption)
@@ -405,18 +573,23 @@ local function EnsurePanel()
         tab:SetSize(TAB_W, TAB_H)
         tab:SetPoint("TOPLEFT", tabBar, "TOPLEFT", 0, -(#self.tabs) * (TAB_H + TAB_GAP))
 
-        local bg = Solid(tab:CreateTexture(nil, "BACKGROUND"))
+        local bg = StoreTex(tab, "BACKGROUND", "category")
         bg:SetAllPoints(tab)
-        bg:SetVertexColor(0.09, 0.09, 0.11, 0.55)
         tab.bg = bg
 
-        local accent = Solid(tab:CreateTexture(nil, "BORDER"))
-        accent:SetSize(4, TAB_H)
-        accent:SetPoint("TOPLEFT", tab, "TOPLEFT", 0, 0)
-        accent:SetVertexColor(0.42, 0.72, 1, 1)
-        tab.accent = accent
+        local selected = StoreTex(tab, "ARTWORK", "categorySelected", 1)
+        selected:SetAllPoints(tab)
+        selected:SetBlendMode("ADD")
+        selected:Hide()
+        tab.selected = selected
 
-        local fs = tab:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        local hover = StoreTex(tab, "ARTWORK", "categoryHover", 2)
+        hover:SetAllPoints(tab)
+        hover:SetBlendMode("ADD")
+        hover:Hide()
+        tab.hover = hover
+
+        local fs = SafeFont(tab, "GameFontNormalMed2", "GameFontNormal")
         fs:SetPoint("LEFT", 14, 0)
         fs:SetJustifyH("LEFT")
         fs:SetText(caption)
@@ -428,11 +601,9 @@ local function EnsurePanel()
         self.tabs[#self.tabs + 1] = { key = key, button = tab, page = page }
         tab:SetScript("OnClick", function() f:SelectTab(key) end)
         tab:SetScript("OnEnter", function(t)
-            if self.activeTab ~= key then t.bg:SetVertexColor(0.16, 0.16, 0.2, 0.85) end
+            if self.activeTab ~= key then t.hover:Show() end
         end)
-        tab:SetScript("OnLeave", function(t)
-            if self.activeTab ~= key then t.bg:SetVertexColor(0.09, 0.09, 0.11, 0.55) end
-        end)
+        tab:SetScript("OnLeave", function(t) t.hover:Hide() end)
         return page
     end
 
@@ -441,15 +612,13 @@ local function EnsurePanel()
         for _, t in ipairs(self.tabs) do
             local on = (t.key == key)
             t.page:SetShown(on)
+            t.button.selected:SetShown(on)
+            if not on then t.button.hover:Hide() end
             if on then
-                t.button.bg:SetVertexColor(0.13, 0.14, 0.19, 0.95)
-                t.button.accent:SetVertexColor(1, 0.82, 0.2, 1)
                 t.button.label:SetTextColor(1, 1, 1)
                 active = t
             else
-                t.button.bg:SetVertexColor(0.09, 0.09, 0.11, 0.55)
-                t.button.accent:SetVertexColor(0.35, 0.35, 0.4, 0.6)
-                t.button.label:SetTextColor(0.72, 0.72, 0.78)
+                t.button.label:SetTextColor(0.82, 0.72, 0.50)
             end
         end
         self.activeTab = key
@@ -469,35 +638,27 @@ local function EnsurePanel()
         local page = f:AddPage(key, caption)
         page.kind = kind
 
-        local refresh = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
-        refresh:SetSize(76, 22)
-        refresh:SetPoint("TOPRIGHT", page, "TOPRIGHT", 0, 0)
-        refresh:SetText(L.refresh)
-        refresh:SetScript("OnClick", function() SendQuery() end)
-
-        local progress = page:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-        progress:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -4)
-        progress:SetWidth(190)
+        local progress = SafeFont(page, "GameFontNormalMed2", "GameFontNormal")
+        progress:SetPoint("TOPLEFT", page, "TOPLEFT", 8, -6)
+        progress:SetWidth(200)
         progress:SetJustifyH("LEFT")
         progress:SetTextColor(1, 0.82, 0.2)
         page.progress = progress
 
-        local status = page:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        status:SetPoint("TOPLEFT", page, "TOPLEFT", 196, -5)
-        status:SetWidth(CONTENT_W - 196 - 86)
+        local status = SafeFont(page, "GameFontHighlightSmall2", "GameFontNormalSmall")
+        status:SetPoint("TOPLEFT", page, "TOPLEFT", 214, -7)
+        status:SetWidth(CONTENT_W - 222)
         status:SetJustifyH("LEFT")
         page.status = status
 
-        -- dark backdrop behind the scrolling area
-        local bg = Solid(page:CreateTexture(nil, "BACKGROUND"))
-        bg:SetPoint("TOPLEFT", page, "TOPLEFT", -4, -30)
-        bg:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", 16, 0)
-        bg:SetVertexColor(0.03, 0.03, 0.04, 0.75)
-        page.scrollBg = bg
+        local headerLine = StoreTex(page, "ARTWORK", "receiptLine")
+        headerLine:SetHeight(3)
+        headerLine:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -28)
+        headerLine:SetPoint("TOPRIGHT", page, "TOPRIGHT", -18, -28)
 
         local scroll = CreateFrame("ScrollFrame", "CollectionPointsScroll_" .. key, page, "UIPanelScrollFrameTemplate")
         scroll:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -34)
-        scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", 0, 0)
+        scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", -18, 0)
         local content = CreateFrame("Frame", nil, scroll)
         content:SetSize(CONTENT_W, 20)
         scroll:SetScrollChild(content)
@@ -509,6 +670,7 @@ local function EnsurePanel()
         page.barIdx = 0
 
         local function ScrollBy(delta)
+            if scroll.UpdateScrollChildRect then scroll:UpdateScrollChildRect() end
             local max = scroll:GetVerticalScrollRange() or 0
             local v = (scroll:GetVerticalScroll() or 0) - delta * 72
             if v < 0 then v = 0 end
@@ -519,7 +681,16 @@ local function EnsurePanel()
         page:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
         scroll:EnableMouseWheel(true)
         scroll:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
-        scroll:SetScript("OnVerticalScroll", function(self) page:UpdateModels() end)
+        -- Preserve the template's OnVerticalScroll so the scrollbar thumb follows SetVerticalScroll.
+        local prevOnVerticalScroll = scroll:GetScript("OnVerticalScroll")
+        scroll:SetScript("OnVerticalScroll", function(self, offset)
+            if prevOnVerticalScroll then
+                prevOnVerticalScroll(self, offset)
+            elseif self.ScrollBar and self.ScrollBar.SetValue then
+                self.ScrollBar:SetValue(offset)
+            end
+            page:UpdateModels()
+        end)
         content:EnableMouseWheel(true)
         content:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
 
@@ -584,7 +755,7 @@ local function EnsurePanel()
                 local bar = EnsureBar(self)
                 bar:SetPoint("TOPLEFT", self.content, "TOPLEFT", 0, -cur)
                 bar.name:SetText(inst.name)
-                bar.accent:SetVertexColor(isRaid and 1 or 0.42, isRaid and 0.5 or 0.72, isRaid and 0.2 or 1, 1)
+                bar.name:SetTextColor(isRaid and 1 or 0.92, isRaid and 0.72 or 0.80, isRaid and 0.30 or 0.48)
                 local right = tag .. "  " .. string.format("%d/%d", done, #inst.bosses)
                 local clearGreen = false
                 if inst.clearPoints > 0 then
@@ -611,8 +782,10 @@ local function EnsurePanel()
                     card.icon:SetTexture(iconTex)
                     card.icon:SetDesaturated(not boss.earned)
                     card.icon:Show()
-                    card.ring:Show()
-                    card.ring:SetVertexColor(0.32, boss.earned and 0.9 or 0.32, boss.earned and 0.42 or 0.36, 1)
+                    card.border:Show()
+                    card.check:SetShown(boss.earned)
+                    card.selected:SetShown(boss.earned)
+                    card.dark:SetShown(not boss.earned)
                     if card.model then
                         card.model:Hide()
                     end
@@ -624,19 +797,16 @@ local function EnsurePanel()
                     if boss.earned then
                         card.name:SetTextColor(1, 1, 1)
                         card.status:SetTextColor(0.42, 1, 0.48)
-                        if card.SetBackdropBorderColor then card:SetBackdropBorderColor(0.26, 0.72, 0.36, 1) end
-                        if card.SetBackdropColor then card:SetBackdropColor(0.07, 0.13, 0.09, 0.92) end
                     else
-                        card.name:SetTextColor(0.78, 0.78, 0.82)
-                        card.status:SetTextColor(0.6, 0.6, 0.65)
-                        if card.SetBackdropBorderColor then card:SetBackdropBorderColor(0.26, 0.26, 0.30, 1) end
-                        if card.SetBackdropColor then card:SetBackdropColor(0.09, 0.09, 0.11, 0.92) end
+                        card.name:SetTextColor(0.78, 0.72, 0.62)
+                        card.status:SetTextColor(0.65, 0.60, 0.52)
                     end
                 end
                 local rows = math.ceil(#inst.bosses / CARDS_PER_ROW)
                 cur = cur + rows * (CARD_H + CARD_GAP) + 6
             end
             self.content:SetHeight(math.max(cur + 4, 20))
+            if self.scroll.UpdateScrollChildRect then self.scroll:UpdateScrollChildRect() end
             self:UpdateModels()
         end
 
@@ -664,7 +834,6 @@ local function EnsurePanel()
                         if not card.modelShown then
                             model:Show()
                             card.icon:Hide()
-                            card.ring:Hide()
                             card.modelShown = true
                         end
                     end
@@ -672,7 +841,6 @@ local function EnsurePanel()
                     card.model:Hide()
                     card.modelShown = false
                     card.icon:Show()
-                    card.ring:Show()
                 end
             end
         end
@@ -759,7 +927,11 @@ local MINIMAP_SHAPES = {
 }
 
 local function TogglePanel()
-    local f = EnsurePanel()
+    local ok, f = pcall(EnsurePanel)
+    if not ok then
+        Out("panel error: " .. tostring(f))
+        return
+    end
     if f:IsShown() then f:Hide() else f:Show() end
 end
 
