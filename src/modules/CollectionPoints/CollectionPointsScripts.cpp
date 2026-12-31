@@ -12,6 +12,7 @@
 #include "ChatPackets.h"
 #include "Config.h"
 #include "Creature.h"
+#include "DB2Stores.h"
 #include "DatabaseEnv.h"
 #include "InstanceResetSchedule.h"
 #include "Log.h"
@@ -67,6 +68,7 @@ struct CollectionSettings
     bool Announce = true;
     int32 ResetWeekDay = 2;
     int32 ResetHour = 8;
+    uint32 TaxiNodeRewardCopper = 10000;   // 1 gold per discovered faction flight point (per character)
 };
 
 class CollectionPointsMgr
@@ -88,6 +90,7 @@ public:
         _settings.Announce = sConfigMgr->GetBoolDefault("CollectionPoints.Announce", true);
         _settings.ResetWeekDay = sConfigMgr->GetIntDefault("ResetSchedule.WeekDay", 2);
         _settings.ResetHour = sConfigMgr->GetIntDefault("ResetSchedule.Hour", 8);
+        _settings.TaxiNodeRewardCopper = uint32(std::max(0, sConfigMgr->GetIntDefault("CollectionPoints.TaxiNodeRewardCopper", 10000)));
     }
 
     void EnsureTables()
@@ -109,6 +112,14 @@ public:
             "`Points` INT UNSIGNED NOT NULL DEFAULT 0,"
             "`ClaimedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
             "PRIMARY KEY (`AccountID`,`InstanceKey`,`PeriodKey`)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        CharacterDatabase.DirectPExecute(
+            "CREATE TABLE IF NOT EXISTS `collection_points_taxi` ("
+            "`Guid` INT UNSIGNED NOT NULL,"
+            "`TaxiNodeID` INT UNSIGNED NOT NULL,"
+            "`RewardCopper` INT UNSIGNED NOT NULL DEFAULT 10000,"
+            "`ClaimedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+            "PRIMARY KEY (`Guid`,`TaxiNodeID`)"
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
     }
 
@@ -227,6 +238,77 @@ public:
         }
     }
 
+    static bool IsTaxiNodeInMask(uint32 nodeId, TaxiMask const& mask)
+    {
+        if (nodeId == 0 || (nodeId - 1) / (sizeof(TaxiMask::value_type) * 8) >= mask.size())
+            return false;
+        uint32 field = uint32((nodeId - 1) / (sizeof(TaxiMask::value_type) * 8));
+        TaxiMask::value_type submask = TaxiMask::value_type(1 << ((nodeId - 1) % (sizeof(TaxiMask::value_type) * 8)));
+        return (mask[field] & submask) != 0;
+    }
+
+    static bool IsFactionTaxiNode(uint32 nodeId, Team team)
+    {
+        TaxiNodesEntry const* node = sTaxiNodesStore.LookupEntry(nodeId);
+        if (!node || !node->IsPartOfTaxiNetwork())
+            return false;
+        return IsTaxiNodeInMask(nodeId, team == ALLIANCE ? sAllianceTaxiNodesMask : sHordeTaxiNodesMask);
+    }
+
+    static std::string TaxiNodeName(TaxiNodesEntry const* node, Player const* player)
+    {
+        if (node)
+        {
+            char const* name = node->Name[player->GetSession()->GetSessionDbcLocale()];
+            if (!name)
+                name = node->Name[DEFAULT_LOCALE];
+            if (name && *name)
+            {
+                std::string result = name;
+                for (char& c : result)
+                    if (c == '|')
+                        c = '/';
+                return result;
+            }
+        }
+        return "Flight Point";
+    }
+
+    void GrantTaxiReward(Player* player, uint32 nodeId)
+    {
+        if (!_settings.Enabled || !_settings.TaxiNodeRewardCopper || !player || !player->GetSession())
+            return;
+        if (!IsFactionTaxiNode(nodeId, player->GetTeam()) || !player->m_taxi.IsTaximaskNodeKnown(nodeId))
+            return;
+
+        uint32 guid = player->GetGUID().GetCounter();
+        if (QueryResult result = CharacterDatabase.PQuery(
+            "SELECT 1 FROM `collection_points_taxi` WHERE `Guid` = {} AND `TaxiNodeID` = {}", guid, nodeId))
+            return;
+
+        CharacterDatabase.DirectPExecute(
+            "INSERT IGNORE INTO `collection_points_taxi` (`Guid`,`TaxiNodeID`,`RewardCopper`) VALUES ({},{},{})",
+            guid, nodeId, _settings.TaxiNodeRewardCopper);
+        player->ModifyMoney(int32(_settings.TaxiNodeRewardCopper));
+
+        std::string name = TaxiNodeName(sTaxiNodesStore.LookupEntry(nodeId), player);
+        ChatHandler(player->GetSession()).SendSysMessage(
+            Trinity::StringFormat("已解锁飞行点「{}」，成就奖励 {} 金币！", name, _settings.TaxiNodeRewardCopper / 10000));
+        TC_LOG_INFO("module.collectionpoints", "guid {} discovered taxi node {} ({}) and received {} copper",
+            guid, nodeId, name, _settings.TaxiNodeRewardCopper);
+    }
+
+    void GrantPendingTaxiRewards(Player* player)
+    {
+        if (!_settings.Enabled || !player)
+            return;
+        for (TaxiNodesEntry const* node : sTaxiNodesStore)
+        {
+            if (node && player->m_taxi.IsTaximaskNodeKnown(node->ID))
+                GrantTaxiReward(player, node->ID);
+        }
+    }
+
     void HandleAddonQuery(Player* player, std::string const& seq)
     {
         if (!player || !player->GetSession())
@@ -238,6 +320,8 @@ public:
             SendAddonLine(player, "X|" + seq + "|disabled");
             return;
         }
+
+        GrantPendingTaxiRewards(player);
 
         uint32 balance = GetBalance(accountId);
         uint32 earnedTotal = 0;
@@ -283,6 +367,15 @@ public:
                 SendAddonLine(player, "B|" + seq + "|" + inst.Key + "|" + boss.Name + "|" + std::to_string(boss.Entry)
                     + "|" + std::to_string(BossPoints(inst)) + "|" + (earned ? "1" : "0"));
             }
+        }
+        // Per-character faction flight point achievements, grouped by continent on the client.
+        for (TaxiNodesEntry const* node : sTaxiNodesStore)
+        {
+            if (!node || !IsFactionTaxiNode(node->ID, player->GetTeam()))
+                continue;
+            bool const earned = player->m_taxi.IsTaximaskNodeKnown(node->ID);
+            SendAddonLine(player, "P|" + seq + "|" + std::to_string(node->ID) + "|" + std::to_string(node->ContinentID)
+                + "|" + TaxiNodeName(node, player) + "|" + (earned ? "1" : "0"));
         }
         SendAddonLine(player, "E|" + seq);
     }
@@ -466,6 +559,16 @@ class collection_points_player : public PlayerScript
 {
 public:
     collection_points_player() : PlayerScript("collection_points_player") { }
+
+    void OnDiscoverTaxi(Player* player, uint32 taxiNodeId) override
+    {
+        CollectionPointsMgr::Instance().GrantTaxiReward(player, taxiNodeId);
+    }
+
+    void OnLogin(Player* player, bool /*isReconnect*/) override
+    {
+        CollectionPointsMgr::Instance().GrantPendingTaxiRewards(player);
+    }
 
     void OnAddonMessageSent(Player* player, uint32 /*type*/, std::string const& prefix, std::string const& text, Player* /*receiver*/) override
     {

@@ -35,3 +35,7 @@ CollectionPoints.Announce = 1
 
 # Log every credit (Logger.module.collectionpoints, level 3 = info).
 Logger.module.collectionpoints = 3,Console Server
+
+# Reward in copper for each newly discovered faction flight point (10000 = 1 gold).
+# Recorded per character in characters.collection_points_taxi so every character can earn it once per node.
+CollectionPoints.TaxiNodeRewardCopper = 10000

@@ -7,13 +7,16 @@ local PREFIX = "CPS"
 local isCN = (GetLocale and GetLocale() == "zhCN")
 local L = isCN and {
     windowTitle = "成就奖励",
-    tabDungeonBoss = "五人本",
-    tabRaidBoss = "团本首领",
+    tabDungeonBoss = "五人副本",
+    tabRaidBoss = "团队副本",
+    tabFlightPoint = "飞行点",
+    taxiProgress = "解锁进度：%d/%d",
+    taxiReward = "+%s 金币",
+    taxiLocked = "未解锁",
     progress = "击杀进度：%d/%d",
     balance = "积分余额：%s",
     earned = "已通过首领获得：%s",
-    pointsCaption = "积分余额：$%s",
-    pointsNote = "可用于商城购物",
+    pointsCaption = "商城积分：$%s",
     minimapTip = "成就奖励",
     minimapHint = "点击打开成就奖励，拖动可移动位置",
     refresh = "刷新",
@@ -29,13 +32,16 @@ local L = isCN and {
     seqFail = "无法发送查询请求。",
 } or {
     windowTitle = "Achievement Rewards",
-    tabDungeonBoss = "Dungeons",
-    tabRaidBoss = "Raid Bosses",
+    tabDungeonBoss = "Dungeon",
+    tabRaidBoss = "Raid",
+    tabFlightPoint = "Flight Points",
+    taxiProgress = "Unlocked: %d/%d",
+    taxiReward = "+%s gold",
+    taxiLocked = "Locked",
     progress = "Killed: %d/%d",
     balance = "Shop points: %s",
     earned = "Earned from bosses: %s",
-    pointsCaption = "Shop points: $%s",
-    pointsNote = "Can be spent in the in-game shop",
+    pointsCaption = "Shop Points: $%s",
     minimapTip = "Achievement Rewards",
     minimapHint = "Click to open Achievement Rewards, drag to move",
     refresh = "Refresh",
@@ -126,6 +132,7 @@ local PANEL_W, PANEL_H = 996, 620
 local TAB_W, TAB_H, TAB_GAP = 172, 34, 6
 local CONTENT_W = 762
 local CARD_W, CARD_H = 146, 209
+local TAXI_CARD_H = 88
 local CARD_GAP = 8
 local CARDS_PER_ROW = 5
 local HEADER_H = 28
@@ -204,48 +211,6 @@ local function CreateStoreInset(parent)
     return frame
 end
 
--- Three-slice gold button using the same Store-Main sprites as StoreButtonTemplate.
-local function MakeStoreButton(parent, text, width, height)
-    local btn = CreateFrame("Button", nil, parent, "BackdropTemplate")
-    btn:SetSize(width, height)
-    local edge = math.floor(height * 0.62)
-    local setParts = function(leftKey, midKey, rightKey)
-        local l, m, r = btn.Left, btn.Middle, btn.Right
-        local a = STORE_TEX[leftKey]
-        l:SetTexCoord(a[1], a[2], a[3], a[4])
-        a = STORE_TEX[midKey]
-        m:SetTexCoord(a[1], a[2], a[3], a[4])
-        a = STORE_TEX[rightKey]
-        r:SetTexCoord(a[1], a[2], a[3], a[4])
-    end
-    btn.Left = btn:CreateTexture(nil, "BACKGROUND")
-    btn.Left:SetSize(edge, height)
-    btn.Left:SetPoint("TOPLEFT")
-    btn.Left:SetPoint("BOTTOMLEFT")
-    btn.Right = btn:CreateTexture(nil, "BACKGROUND")
-    btn.Right:SetSize(edge, height)
-    btn.Right:SetPoint("TOPRIGHT")
-    btn.Right:SetPoint("BOTTOMRIGHT")
-    btn.Middle = btn:CreateTexture(nil, "BACKGROUND")
-    btn.Middle:SetPoint("TOPLEFT", btn.Left, "TOPRIGHT")
-    btn.Middle:SetPoint("BOTTOMRIGHT", btn.Right, "BOTTOMLEFT")
-    setParts("btnUpLeft", "btnUpMiddle", "btnUpRight")
-    pcall(btn.SetNormalFontObject, btn, _G["GameFontNormalMed2"] or "GameFontNormal")
-    pcall(btn.SetHighlightFontObject, btn, _G["GameFontHighlightMed2"] or "GameFontHighlight")
-    pcall(btn.SetDisabledFontObject, btn, _G["GameFontDisableMed2"] or "GameFontDisable")
-    btn:SetText(text)
-    btn:SetHighlightTexture("Interface\\Buttons\\UI-Panel-Button-Highlight", "ADD")
-    btn:SetScript("OnMouseDown", function(self)
-        if self:IsEnabled() then setParts("btnDownLeft", "btnDownMiddle", "btnDownRight") end
-    end)
-    btn:SetScript("OnMouseUp", function(self)
-        if self:IsEnabled() then setParts("btnUpLeft", "btnUpMiddle", "btnUpRight") end
-    end)
-    btn:SetScript("OnEnable", function() setParts("btnUpLeft", "btnUpMiddle", "btnUpRight") end)
-    btn:SetScript("OnDisable", function() setParts("btnDisabledLeft", "btnDisabledMiddle", "btnDisabledRight") end)
-    return btn
-end
-
 local function SelfChannel()
     if IsInRaid and IsInRaid() then return "RAID" end
     if (IsInGroup and IsInGroup()) or (GetNumPartyMembers and GetNumPartyMembers() > 0) then return "PARTY" end
@@ -259,7 +224,7 @@ local function SendQuery()
         return
     end
     local seq = string.format("%x%04x", math.floor(GetTime and GetTime() or 0) % 0xffffff, math.random(0, 0xffff))
-    pending = { seq = seq, expires = (GetTime and GetTime() or 0) + 8, instances = {}, order = {}, total = { balance = "?", earned = "?" }, clearByKey = {} }
+    pending = { seq = seq, expires = (GetTime and GetTime() or 0) + 8, instances = {}, order = {}, total = { balance = "?", earned = "?" }, clearByKey = {}, taxiNodes = {} }
     local channel, me = SelfChannel()
     local ok, res = pcall(send, PREFIX, "Q|" .. seq, channel, me)
     if not ok then
@@ -287,7 +252,7 @@ local function InstanceData(key)
 end
 
 local function OnLine(text)
-    local tag, seq, a, b, c, d, e, f = strsplit("|", text)
+    local tag, seq, a, b, c, d, e = strsplit("|", text)
     if not seq or not pending or seq ~= pending.seq then return end
     if tag == "T" then
         pending.total.balance = a or "?"
@@ -305,6 +270,11 @@ local function OnLine(text)
         local inst = InstanceData(a)
         if inst then
             inst.bosses[#inst.bosses + 1] = { name = Sanitize(b), entry = c, points = tonumber(d) or 0, earned = (e == "1") }
+        end
+    elseif tag == "P" then
+        local id = tonumber(a)
+        if id and pending.taxiNodes then
+            pending.taxiNodes[id] = { id = id, continent = tonumber(b) or 0, name = Sanitize(c), earned = (d == "1") }
         end
     elseif tag == "E" then
         pending.done = true
@@ -358,6 +328,31 @@ local function EnsureBar(f)
     end
     bar:Show()
     return bar
+end
+
+local SUBHEADER_H = 20
+local function EnsureSubHeader(f)
+    f.subIdx = (f.subIdx or 0) + 1
+    local i = f.subIdx
+    local row = f.subs and f.subs[i]
+    if not row then
+        row = CreateFrame("Frame", nil, f.content)
+        row:SetSize(CONTENT_W, SUBHEADER_H)
+        local line = StoreTex(row, "BORDER", "receiptLine", -1)
+        line:SetHeight(3)
+        line:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 0)
+        line:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", 0, 0)
+        line:SetAlpha(0.5)
+        local label = SafeFont(row, "GameFontHighlightSmall2", "GameFontNormalSmall")
+        label:SetPoint("LEFT", 6, 1)
+        label:SetJustifyH("LEFT")
+        label:SetTextColor(0.80, 0.74, 0.58)
+        row.label = label
+        f.subs = f.subs or {}
+        f.subs[i] = row
+    end
+    row:Show()
+    return row
 end
 
 local function EnsureCard(f)
@@ -425,6 +420,48 @@ local function EnsureCard(f)
 
         c:SetScript("OnEnter", function(self) self.hover:Show() end)
         c:SetScript("OnLeave", function(self) self.hover:Hide() end)
+        f.cards[i] = c
+    end
+    c:Show()
+    return c
+end
+
+-- Compact card for flight point achievements: no portrait/model area, just name, reward and status.
+local function EnsureTaxiCard(f)
+    f.cardIdx = f.cardIdx + 1
+    local i = f.cardIdx
+    local c = f.cards[i]
+    if not c then
+        c = CreateFrame("Frame", nil, f.content)
+        c:SetSize(CARD_W, TAXI_CARD_H)
+        local bg = StoreTex(c, "BACKGROUND", "card")
+        bg:SetAllPoints(c)
+        local selected = StoreTex(c, "ARTWORK", "cardSelected", 1)
+        selected:SetAllPoints(c)
+        selected:SetBlendMode("ADD")
+        selected:Hide()
+        c.selected = selected
+        local dark = Solid(c:CreateTexture(nil, "ARTWORK", nil, 2))
+        dark:SetAllPoints(c)
+        dark:SetVertexColor(0, 0, 0, 0.45)
+        dark:Hide()
+        c.dark = dark
+        local name = SafeFont(c, "GameFontNormalMed3", "GameFontNormalSmall")
+        name:SetPoint("TOP", c, "TOP", 0, -14)
+        name:SetSize(CARD_W - 12, 30)
+        name:SetJustifyH("CENTER")
+        name:SetJustifyV("TOP")
+        c.name = name
+        local pts = SafeFont(c, "GameFontNormalMed2", "GameFontNormalSmall")
+        pts:SetPoint("TOP", c, "TOP", 0, -46)
+        pts:SetWidth(CARD_W - 12)
+        pts:SetJustifyH("CENTER")
+        c.points = pts
+        local status = SafeFont(c, "GameFontNormalSmall2", "GameFontNormalSmall")
+        status:SetPoint("TOP", c, "TOP", 0, -66)
+        status:SetWidth(CARD_W - 12)
+        status:SetJustifyH("CENTER")
+        c.status = status
         f.cards[i] = c
     end
     c:Show()
@@ -528,11 +565,6 @@ local function EnsurePanel()
     points:SetText(string.format(L.pointsCaption, "—"))
     f.pointsText = points
 
-    local pointsNote = SafeFont(leftDisplay, "GameFontHighlightSmall2", "GameFontNormalSmall")
-    pointsNote:SetPoint("TOPLEFT", leftDisplay, "TOPLEFT", 10, -32)
-    pointsNote:SetJustifyH("LEFT")
-    pointsNote:SetText("(" .. L.pointsNote .. ")")
-    f.pointsNoteText = pointsNote
 
     function f:UpdatePoints()
         local balance = (pending and pending.total and pending.total.balance) or "?"
@@ -554,18 +586,17 @@ local function EnsurePanel()
     f.activeTab = nil
     f.activePage = nil
 
-    -- bottom shop-style footer: note on the left, gold refresh button on the right
-    local footerNote = SafeFont(rightDisplay, "GameFontHighlightSmall2", "GameFontNormalSmall")
-    footerNote:SetPoint("BOTTOMLEFT", 8, 12)
-    footerNote:SetText("(" .. L.pointsNote .. ")")
-    local refresh = MakeStoreButton(rightDisplay, L.refresh, 140, 30)
-    refresh:SetPoint("BOTTOM", rightInset, "BOTTOM", 0, 20)
+    -- bottom red refresh button, same height as the top progress bar
+    local refresh = CreateFrame("Button", nil, rightDisplay, "UIPanelButtonTemplate")
+    refresh:SetSize(140, 28)
+    refresh:SetPoint("BOTTOM", rightInset, "BOTTOM", 0, 8)
+    refresh:SetText(L.refresh)
     refresh:SetScript("OnClick", function() SendQuery() end)
     f.refreshButton = refresh
 
     local pageArea = CreateFrame("Frame", nil, rightDisplay)
     pageArea:SetPoint("TOPLEFT", rightDisplay, "TOPLEFT", 0, 0)
-    pageArea:SetPoint("BOTTOMRIGHT", rightDisplay, "BOTTOMRIGHT", 0, 56)
+    pageArea:SetPoint("BOTTOMRIGHT", rightDisplay, "BOTTOMRIGHT", 0, 44)
     f.pageArea = pageArea
 
     function f:AddPage(key, caption)
@@ -848,10 +879,191 @@ local function EnsurePanel()
         return page
     end
 
+    -- ----------------------------------------------------------------------------
+    -- Flight point achievement page: per-character, grouped by continent
+    -- ----------------------------------------------------------------------------
+    -- Flight point names are usually "<place>, <zone>" (localized comma); the suffix after the
+    -- comma groups points of the same sub-map. A few names have no suffix and stand alone.
+    local function TaxiSuffix(name)
+        name = name or ""
+        -- Plain (non-pattern) search: a Lua [..] class matches single bytes and would split
+        -- multi-byte Chinese text, so test each separator as a whole character.
+        local pos = name:find("，", 1, true)
+        local sepLen = 3
+        if not pos then
+            pos = name:find(",", 1, true)
+            sepLen = 1
+        end
+        if pos and pos + sepLen - 1 < #name then
+            local suffix = name:sub(pos + sepLen):gsub("^%s+", ""):gsub("%s+$", "")
+            local prefix = name:sub(1, pos - 1):gsub("^%s+", ""):gsub("%s+$", "")
+            return suffix, prefix
+        end
+        return name, nil
+    end
+
+    local function CreateTaxiPage(key, caption, kind)
+        local page = f:AddPage(key, caption)
+        page.kind = kind
+
+        local progress = SafeFont(page, "GameFontNormalMed2", "GameFontNormal")
+        progress:SetPoint("TOPLEFT", page, "TOPLEFT", 8, -6)
+        progress:SetWidth(200)
+        progress:SetJustifyH("LEFT")
+        progress:SetTextColor(1, 0.82, 0.2)
+        page.progress = progress
+
+        local status = SafeFont(page, "GameFontHighlightSmall2", "GameFontNormalSmall")
+        status:SetPoint("TOPLEFT", page, "TOPLEFT", 214, -7)
+        status:SetWidth(CONTENT_W - 222)
+        status:SetJustifyH("LEFT")
+        page.status = status
+
+        local headerLine = StoreTex(page, "ARTWORK", "receiptLine")
+        headerLine:SetHeight(3)
+        headerLine:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -28)
+        headerLine:SetPoint("TOPRIGHT", page, "TOPRIGHT", -18, -28)
+
+        local scroll = CreateFrame("ScrollFrame", "CollectionPointsScroll_" .. key, page, "UIPanelScrollFrameTemplate")
+        scroll:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -34)
+        scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", -18, 0)
+        local content = CreateFrame("Frame", nil, scroll)
+        content:SetSize(CONTENT_W, 20)
+        scroll:SetScrollChild(content)
+        page.scroll = scroll
+        page.content = content
+        page.cards = {}
+        page.bars = {}
+        page.subs = {}
+        page.cardIdx = 0
+        page.barIdx = 0
+        page.subIdx = 0
+        page.UpdateModels = function() end
+
+        local function ScrollBy(delta)
+            if scroll.UpdateScrollChildRect then scroll:UpdateScrollChildRect() end
+            local max = scroll:GetVerticalScrollRange() or 0
+            local v = (scroll:GetVerticalScroll() or 0) - delta * 72
+            if v < 0 then v = 0 end
+            if v > max then v = max end
+            scroll:SetVerticalScroll(v)
+        end
+        page:EnableMouseWheel(true)
+        page:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+        scroll:EnableMouseWheel(true)
+        scroll:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+        content:EnableMouseWheel(true)
+        content:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+
+        local function Clear()
+            for i = 1, #page.cards do page.cards[i]:Hide() end
+            for i = 1, #page.bars do page.bars[i]:Hide() end
+            for i = 1, #(page.subs or {}) do page.subs[i]:Hide() end
+            page.cardIdx = 0
+            page.barIdx = 0
+            page.subIdx = 0
+            content:SetHeight(20)
+        end
+
+        function page:Render()
+            Clear()
+            panel:UpdatePoints()
+            panel:UpdateProgress(self.kind)
+            if not pending then
+                self.status:SetText(L.noData)
+                return
+            end
+            if pending.disabled then
+                self.status:SetText(L.disabled)
+                return
+            end
+            if not pending.done then
+                if pending.expires > 0 and (GetTime and GetTime() or 0) > pending.expires then
+                    pending = nil
+                    panel:UpdateProgress(self.kind)
+                    self.status:SetText(L.timeout)
+                    return
+                end
+                self.status:SetText("...")
+                return
+            end
+            self.status:SetText("")
+
+            local groups = {}
+            for _, node in pairs(pending.taxiNodes or {}) do
+                local cid = node.continent or 0
+                if not groups[cid] then groups[cid] = {} end
+                groups[cid][#groups[cid] + 1] = node
+            end
+            local continents = {}
+            for cid in pairs(groups) do continents[#continents + 1] = cid end
+            table.sort(continents, function(x, y) return x < y end)
+
+            local cur = 0
+            for _, cid in ipairs(continents) do
+                local nodes = groups[cid]
+                for _, n in ipairs(nodes) do
+                    local suffix, prefix = TaxiSuffix(n.name)
+                    n.suffix = suffix
+                    n.prefix = prefix or n.name
+                end
+                table.sort(nodes, function(a, b)
+                    if a.suffix ~= b.suffix then return a.suffix < b.suffix end
+                    return a.name < b.name
+                end)
+                cur = cur + 6
+
+                local lastSuffix = nil
+                local idxInGroup = 0
+                for bi, node in ipairs(nodes) do
+                    if node.suffix ~= lastSuffix then
+                        if lastSuffix ~= nil then
+                            cur = cur + math.ceil(idxInGroup / CARDS_PER_ROW) * (TAXI_CARD_H + CARD_GAP) + 4
+                        end
+                        lastSuffix = node.suffix
+                        idxInGroup = 0
+                        local sub = EnsureSubHeader(self)
+                        sub:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -cur)
+                        sub.label:SetText(node.suffix)
+                        cur = cur + SUBHEADER_H + 2
+                    end
+                    idxInGroup = idxInGroup + 1
+                    local col = (idxInGroup - 1) % CARDS_PER_ROW
+                    local row = math.floor((idxInGroup - 1) / CARDS_PER_ROW)
+                    local card = EnsureTaxiCard(self)
+                    card:SetPoint("TOPLEFT", content, "TOPLEFT", col * (CARD_W + CARD_GAP), -(cur + row * (TAXI_CARD_H + CARD_GAP)))
+                    card.name:SetText(node.prefix)
+                    card.points:SetText(string.format(L.taxiReward, "1"))
+                    card.points:SetTextColor(1, 0.82, 0.2)
+                    card.status:SetText(node.earned and L.earnedMark or L.taxiLocked)
+                    if node.earned then
+                        card.name:SetTextColor(1, 1, 1)
+                        card.status:SetTextColor(0.42, 1, 0.48)
+                    else
+                        card.name:SetTextColor(0.78, 0.72, 0.62)
+                        card.status:SetTextColor(0.65, 0.60, 0.52)
+                    end
+                end
+                if lastSuffix ~= nil then
+                    cur = cur + math.ceil(idxInGroup / CARDS_PER_ROW) * (TAXI_CARD_H + CARD_GAP) + 6
+                end
+            end
+            content:SetHeight(math.max(cur + 4, 20))
+            if scroll.UpdateScrollChildRect then scroll:UpdateScrollChildRect() end
+        end
+        return page
+    end
+
     -- progress for the given kind: killed / total bosses (raids follow the current reset period)
     function f:UpdateProgress(kind)
         local done, total = 0, 0
         if pending and pending.done then
+            if kind == 2 then
+                for _, node in pairs(pending.taxiNodes or {}) do
+                    total = total + 1
+                    if node.earned then done = done + 1 end
+                end
+            else
             for _, key in ipairs(pending.order) do
                 local inst = pending.instances[key]
                 if inst and inst.kind == kind then
@@ -861,19 +1073,21 @@ local function EnsurePanel()
                     end
                 end
             end
+            end
         end
         for _, t in ipairs(self.tabs) do
             if t.page.kind == kind and t.page.progress then
-                t.page.progress:SetText(string.format(L.progress, done, total))
+                t.page.progress:SetText(string.format(kind == 2 and L.taxiProgress or L.progress, done, total))
             end
         end
     end
 
+    f.taxiPage = CreateTaxiPage("flightpoint", L.tabFlightPoint, 2)
     f.dungeonPage = CreateBossPage("dungeonboss", L.tabDungeonBoss, 0)
     f.raidPage = CreateBossPage("raidboss", L.tabRaidBoss, 1)
 
     f:SetScript("OnShow", function(self)
-        self:SelectTab(self.activeTab or "dungeonboss")
+        self:SelectTab(self.activeTab or "flightpoint")
         if not pending or pending.done or (pending.expires > 0 and (GetTime and GetTime() or 0) > pending.expires) then
             SendQuery()
         else
