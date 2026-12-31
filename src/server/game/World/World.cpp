@@ -66,6 +66,7 @@
 #include "IPLocation.h"
 #include "InstanceLockMgr.h"
 #include "ItemBonusMgr.h"
+#include "ItemEnchantmentMgr.h"
 #include "LFGMgr.h"
 #include "Language.h"
 #include "LanguageMgr.h"
@@ -776,6 +777,7 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Transmog.IgnoreLevelRequirement"sv, .DefaultValue = false, .Index = CONFIG_TRANSMOG_IGNORE_LEVEL_REQUIREMENT },
         { .Name = "Classic.ForeverRage"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_FOREVER_RAGE },
         { .Name = "Creature.WoundedSlowdown"sv, .DefaultValue = true, .Index = CONFIG_CREATURE_WOUNDED_SLOWDOWN },
+        { .Name = "RandomSuffix.Weighted"sv, .DefaultValue = true, .Index = CONFIG_RANDOM_SUFFIX_WEIGHTED },
     } };
 
     static constexpr ConfigOptionLoadDefinitionArray<uint32, INT_CONFIG_VALUE_COUNT> ints =
@@ -1061,6 +1063,10 @@ void World::LoadConfigSettings(bool reload)
         // Classic.ForeverRage: rage per normal hit for each second of weapon speed (measured on live)
         { .Name = "Classic.ForeverRage.OneHandPerSpeed"sv, .DefaultValue = 3.5f, .Index = CONFIG_CLASSIC_FOREVER_RAGE_ONE_HAND, .Min = 0.0f, .Max = 20.0f },
         { .Name = "Classic.ForeverRage.TwoHandPerSpeed"sv, .DefaultValue = 4.5f, .Index = CONFIG_CLASSIC_FOREVER_RAGE_TWO_HAND, .Min = 0.0f, .Max = 20.0f },
+        // random suffix strength per item quality (stat shares are scaled at server start, restart to apply)
+        { .Name = "RandomSuffix.GreenStrength"sv, .DefaultValue = 1.0f, .Index = CONFIG_RANDOM_SUFFIX_GREEN_STRENGTH, .Min = 0.01f, .Max = 5.0f, .Reloadable = false },
+        { .Name = "RandomSuffix.BlueStrength"sv, .DefaultValue = 0.50f, .Index = CONFIG_RANDOM_SUFFIX_BLUE_STRENGTH, .Min = 0.01f, .Max = 5.0f, .Reloadable = false },
+        { .Name = "RandomSuffix.PurpleStrength"sv, .DefaultValue = 0.25f, .Index = CONFIG_RANDOM_SUFFIX_PURPLE_STRENGTH, .Min = 0.01f, .Max = 5.0f, .Reloadable = false },
     } };
 
     static constexpr ConfigOptionLoadDefinitionArray<float, MAX_RATES> rates =
@@ -1508,6 +1514,9 @@ bool World::SetInitialWorldSettings()
         TC_LOG_FATAL("server.loading", "Unable to load db2 files for {} locale specified in DBC.Locale config!", localeNames[m_defaultDbcLocale]);
         return false;
     }
+
+    // RandomSuffix.*Strength: scale the hotfix-backed suffix ItemBonus rows before hotfix_data hashes and ItemBonusMgr indexes them
+    ApplyRandomSuffixStrengthConfig();
 
     TC_LOG_INFO("server.loading", "Loading hotfix blobs...");
     sDB2Manager.LoadHotfixBlob(m_availableDbcLocaleMask);

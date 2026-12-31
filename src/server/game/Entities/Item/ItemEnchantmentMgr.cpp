@@ -24,6 +24,9 @@
 #include "Log.h"
 #include "ObjectMgr.h"
 #include "Timer.h"
+#include "World.h"
+#include <algorithm>
+#include <cmath>
 #include <list>
 #include <vector>
 
@@ -36,6 +39,296 @@ namespace
     };
 
     std::unordered_map<uint32, RandomBonusListIds> _storage;
+
+    // Random-suffix pools: green items pick a suffix from the pools from item_template_addon / item_random_bonus_list_template and then
+    // apply its scaled copy; non-set rare / epic gear rolls directly from the scaled copies. The three sets of scaled copies share the
+    // same 52 suffixes at 100% base shares in the hotfix rows (see random-suffix-optimize-20261231.sql); the server scales their stat
+    // shares in memory at startup from RandomSuffix.*Strength before hotfix_data is hashed and the ItemBonus store is indexed, so the
+    // client receives the same scaled values the server applies. Bonus list ids: green 52001+, blue 50001+, purple 51001+.
+    constexpr uint16 GREEN_SCALED_LIST_BASE = 52000;
+    constexpr uint16 BLUE_SCALED_LIST_BASE = 50000;
+    constexpr uint16 PURPLE_SCALED_LIST_BASE = 51000;
+    constexpr uint16 SCALED_LIST_RANGE = 1000;
+
+    enum class SuffixCategory : uint8
+    {
+        Physical,
+        Caster,
+        Hybrid,
+        Neutral
+    };
+
+    enum class StatProfile : uint8
+    {
+        Physical,
+        Caster,
+        Hybrid,
+        Neutral
+    };
+
+    struct CategoryWeights
+    {
+        double Physical = 0.0;
+        double Caster = 0.0;
+        double Hybrid = 0.0;
+        double Neutral = 0.0;
+    };
+
+    std::unordered_map<uint32, SuffixCategory> _suffixCategories;
+    std::unordered_map<uint32, int32> _suffixIds;                       // bonus list id -> suffix id (ItemBonus type 5 value 0)
+    std::unordered_map<int32, int32> _greenListBySuffix;                // suffix id -> green scaled bonus list id
+    RandomBonusListIds _scaledPools[3];     // 0 = green, 1 = blue, 2 = purple
+
+    bool IsCasterItemStat(int32 stat)
+    {
+        switch (stat)
+        {
+            case ITEM_MOD_INTELLECT:
+            case ITEM_MOD_SPIRIT:
+            case ITEM_MOD_SPELL_HEALING_DONE:
+            case ITEM_MOD_SPELL_DAMAGE_DONE:
+            case ITEM_MOD_MANA_REGENERATION:
+            case ITEM_MOD_SPELL_POWER:
+                return true;
+            default:
+                break;
+        }
+
+        // Classic 1.60: damage done by a spell school (holy .. arcane), 83 is physical-school damage
+        return stat >= 84 && stat <= 89;
+    }
+
+    bool IsPhysicalItemStat(int32 stat)
+    {
+        switch (stat)
+        {
+            case ITEM_MOD_AGILITY:
+            case ITEM_MOD_STRENGTH:
+            case ITEM_MOD_ATTACK_POWER:
+            case ITEM_MOD_DEFENSE_SKILL_RATING:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    SuffixCategory ClassifySuffix(uint32 bonusListId)
+    {
+        auto itr = _suffixCategories.find(bonusListId);
+        if (itr != _suffixCategories.end())
+            return itr->second;
+
+        bool physical = false;
+        bool caster = false;
+        for (ItemBonusEntry const* bonus : ItemBonusMgr::GetItemBonuses(bonusListId))
+        {
+            if (bonus->Type != ITEM_BONUS_STAT)
+                continue;
+            int32 stat = bonus->Value[0];
+            if (IsPhysicalItemStat(stat))
+                physical = true;
+            if (IsCasterItemStat(stat))
+                caster = true;
+        }
+
+        SuffixCategory category = physical && caster ? SuffixCategory::Hybrid : physical ? SuffixCategory::Physical : caster ? SuffixCategory::Caster : SuffixCategory::Neutral;
+        _suffixCategories[bonusListId] = category;
+        return category;
+    }
+
+    int32 GetSuffixId(uint32 bonusListId)
+    {
+        auto itr = _suffixIds.find(bonusListId);
+        if (itr != _suffixIds.end())
+            return itr->second;
+
+        int32 suffixId = -1;
+        for (ItemBonusEntry const* bonus : ItemBonusMgr::GetItemBonuses(bonusListId))
+            if (bonus->Type == ITEM_BONUS_SUFFIX)
+            {
+                suffixId = bonus->Value[0];
+                break;
+            }
+
+        _suffixIds[bonusListId] = suffixId;
+        return suffixId;
+    }
+
+    StatProfile GetItemStatProfile(ItemTemplate const* itemProto)
+    {
+        bool physical = false;
+        bool caster = false;
+        for (uint32 i = 0; i < MAX_ITEM_PROTO_STATS; ++i)
+        {
+            int32 stat = itemProto->GetStatModifierBonusStat(i);
+            if (stat < 0 || itemProto->GetStatPercentEditor(i) <= 0)
+                continue;
+            if (IsPhysicalItemStat(stat))
+                physical = true;
+            if (IsCasterItemStat(stat))
+                caster = true;
+        }
+
+        if (physical && caster)
+            return StatProfile::Hybrid;
+        if (physical)
+            return StatProfile::Physical;
+        if (caster)
+            return StatProfile::Caster;
+        return StatProfile::Neutral;
+    }
+
+    CategoryWeights GetSuffixCategoryWeights(StatProfile profile, ItemTemplate const* itemProto)
+    {
+        switch (profile)
+        {
+            case StatProfile::Physical:
+                return { 1.0, 0.0, 0.0, 1.0 };
+            case StatProfile::Caster:
+                return { 0.0, 1.0, 0.0, 1.0 };
+            case StatProfile::Hybrid:
+                return { 0.40, 0.40, 0.15, 0.05 };
+            case StatProfile::Neutral:
+                break;
+        }
+
+        // Items without stats of their own (most green random-suffix templates): lean by armor / weapon type instead of class,
+        // because classic gear is shared between classes (rogue / feral druid agility leather, paladin plate, shaman mail...).
+        if (itemProto->GetClass() == ITEM_CLASS_ARMOR)
+        {
+            switch (itemProto->GetSubClass())
+            {
+                case ITEM_SUBCLASS_ARMOR_CLOTH:
+                    return { 0.08, 0.82, 0.00, 0.10 };
+                case ITEM_SUBCLASS_ARMOR_LEATHER:
+                case ITEM_SUBCLASS_ARMOR_MAIL:
+                case ITEM_SUBCLASS_ARMOR_PLATE:
+                    return { 0.45, 0.42, 0.03, 0.10 };
+                case ITEM_SUBCLASS_ARMOR_SHIELD:
+                    return { 0.55, 0.38, 0.00, 0.07 };
+                default:
+                    return { 0.45, 0.45, 0.02, 0.08 };
+            }
+        }
+
+        if (itemProto->GetClass() == ITEM_CLASS_WEAPON)
+        {
+            switch (itemProto->GetSubClass())
+            {
+                case ITEM_SUBCLASS_WEAPON_DAGGER:
+                    return { 0.42, 0.48, 0.05, 0.05 };
+                case ITEM_SUBCLASS_WEAPON_STAFF:
+                    return { 0.20, 0.70, 0.05, 0.05 };
+                case ITEM_SUBCLASS_WEAPON_WAND:
+                    return { 0.03, 0.92, 0.00, 0.05 };
+                case ITEM_SUBCLASS_WEAPON_BOW:
+                case ITEM_SUBCLASS_WEAPON_GUN:
+                case ITEM_SUBCLASS_WEAPON_CROSSBOW:
+                    return { 0.90, 0.05, 0.00, 0.05 };
+                case ITEM_SUBCLASS_WEAPON_AXE:
+                case ITEM_SUBCLASS_WEAPON_MACE:
+                case ITEM_SUBCLASS_WEAPON_SWORD:
+                case ITEM_SUBCLASS_WEAPON_FIST_WEAPON:
+                    return { 0.62, 0.30, 0.03, 0.05 };
+                case ITEM_SUBCLASS_WEAPON_AXE2:
+                case ITEM_SUBCLASS_WEAPON_MACE2:
+                case ITEM_SUBCLASS_WEAPON_POLEARM:
+                case ITEM_SUBCLASS_WEAPON_SWORD2:
+                    return { 0.70, 0.23, 0.02, 0.05 };
+                case ITEM_SUBCLASS_WEAPON_THROWN:
+                    return { 0.55, 0.40, 0.00, 0.05 };
+                default:
+                    return { 0.50, 0.43, 0.02, 0.05 };
+            }
+        }
+
+        return { 0.50, 0.45, 0.00, 0.05 };
+    }
+
+    double GetCategoryWeight(CategoryWeights const& weights, SuffixCategory category)
+    {
+        switch (category)
+        {
+            case SuffixCategory::Physical: return weights.Physical;
+            case SuffixCategory::Caster:   return weights.Caster;
+            case SuffixCategory::Hybrid:   return weights.Hybrid;
+            case SuffixCategory::Neutral:  return weights.Neutral;
+        }
+        return 0.0;
+    }
+
+    ItemRandomBonusListId SelectSuffixFromPool(RandomBonusListIds const& pool, ItemTemplate const* itemProto)
+    {
+        if (pool.BonusListIDs.empty())
+            return 0;
+
+        // RandomSuffix.Weighted = 0: the original random pool behaviour (no stat-profile filtering, no category weights).
+        if (!sWorld->getBoolConfig(CONFIG_RANDOM_SUFFIX_WEIGHTED))
+        {
+            std::vector<int32> plainIds = pool.BonusListIDs;
+            std::vector<double> plainChances = pool.Chances;
+            return *Trinity::Containers::SelectRandomWeightedContainerElement(plainIds, std::span(plainChances));
+        }
+
+        StatProfile profile = GetItemStatProfile(itemProto);
+        CategoryWeights weights = GetSuffixCategoryWeights(profile, itemProto);
+
+        std::vector<int32> candidates;
+        std::vector<double> chances;
+        candidates.reserve(pool.BonusListIDs.size());
+        chances.reserve(pool.Chances.size());
+        for (std::size_t i = 0; i < pool.BonusListIDs.size(); ++i)
+        {
+            double weight = GetCategoryWeight(weights, ClassifySuffix(pool.BonusListIDs[i]));
+            if (weight <= 0.0)
+                continue;
+            candidates.push_back(pool.BonusListIDs[i]);
+            chances.push_back(pool.Chances[i] * weight);
+        }
+
+        if (candidates.empty())
+            return 0;
+
+        return *Trinity::Containers::SelectRandomWeightedContainerElement(candidates, std::span(chances));
+    }
+}
+
+// RandomSuffix.GreenStrength / BlueStrength / PurpleStrength: scale the stat shares of the three hotfix-backed suffix sets in memory
+// before sDB2Manager.LoadHotfixData hashes the records and ItemBonusMgr::Load indexes them, so the client receives the same values the
+// server applies. The hotfix rows in the database stay at 100% base shares (random-suffix-optimize-20261231.sql).
+void ApplyRandomSuffixStrengthConfig()
+{
+    float factors[3] =
+    {
+        sWorld->getFloatConfig(CONFIG_RANDOM_SUFFIX_GREEN_STRENGTH),
+        sWorld->getFloatConfig(CONFIG_RANDOM_SUFFIX_BLUE_STRENGTH),
+        sWorld->getFloatConfig(CONFIG_RANDOM_SUFFIX_PURPLE_STRENGTH)
+    };
+    uint16 bases[3] = { GREEN_SCALED_LIST_BASE, BLUE_SCALED_LIST_BASE, PURPLE_SCALED_LIST_BASE };
+
+    uint32 scaledRows = 0;
+    for (ItemBonusEntry const* constEntry : sItemBonusStore)
+    {
+        ItemBonusEntry* entry = const_cast<ItemBonusEntry*>(constEntry);
+        if (entry->Type != ITEM_BONUS_STAT)
+            continue;
+
+        int32 tier = -1;
+        for (uint32 i = 0; i < 3; ++i)
+            if (entry->ParentItemBonusListID > bases[i] && entry->ParentItemBonusListID < bases[i] + SCALED_LIST_RANGE)
+            {
+                tier = int32(i);
+                break;
+            }
+
+        if (tier < 0)
+            continue;
+
+        entry->Value[1] = std::max<int32>(1, int32(std::lround(double(entry->Value[1]) * double(factors[tier]))));
+        ++scaledRows;
+    }
+
+    TC_LOG_INFO("server.loading", ">> Applied random suffix strengths: green {:.2f}, blue {:.2f}, purple {:.2f} ({} stat rows)", factors[0], factors[1], factors[2], scaledRows);
 }
 
 void LoadItemRandomBonusListTemplates()
@@ -43,6 +336,11 @@ void LoadItemRandomBonusListTemplates()
     uint32 oldMSTime = getMSTime();
 
     _storage.clear();
+    _suffixCategories.clear();
+    _suffixIds.clear();
+    _greenListBySuffix.clear();
+    for (RandomBonusListIds& pool : _scaledPools)
+        pool = RandomBonusListIds();
 
     //                                               0   1            2
     QueryResult result = WorldDatabase.Query("SELECT Id, BonusListID, Chance FROM item_random_bonus_list_template");
@@ -82,6 +380,33 @@ void LoadItemRandomBonusListTemplates()
     }
     else
         TC_LOG_INFO("server.loading", ">> Loaded 0 Random item bonus list definitions. DB table `item_random_bonus_list_template` is empty.");
+
+    // scaled suffix pools for green / blue / purple gear (equal chance per suffix, weights are applied at selection). The green
+    // pools are reached through the item's original tree pool, which only decides which suffixes the item may roll.
+    uint32 scaledCount = 0;
+    uint16 scaledBases[3] = { GREEN_SCALED_LIST_BASE, BLUE_SCALED_LIST_BASE, PURPLE_SCALED_LIST_BASE };
+    for (uint16 offset = 1; offset < SCALED_LIST_RANGE; ++offset)
+    {
+        for (uint32 tier = 0; tier < 3; ++tier)
+        {
+            uint32 listId = scaledBases[tier] + offset;
+            if (ItemBonusMgr::GetItemBonuses(listId).empty())
+                continue;
+
+            _scaledPools[tier].BonusListIDs.push_back(listId);
+            _scaledPools[tier].Chances.push_back(1.0);
+            if (tier == 0)
+            {
+                int32 suffixId = GetSuffixId(listId);
+                if (suffixId >= 0)
+                    _greenListBySuffix[suffixId] = listId;
+            }
+            ++scaledCount;
+        }
+    }
+
+    TC_LOG_INFO("server.loading", ">> Loaded {} scaled random suffix lists (green {}, blue {}, purple {})", scaledCount,
+        _scaledPools[0].BonusListIDs.size(), _scaledPools[1].BonusListIDs.size(), _scaledPools[2].BonusListIDs.size());
 }
 
 ItemRandomBonusListId GenerateItemRandomBonusListId(uint32 item_id)
@@ -90,18 +415,63 @@ ItemRandomBonusListId GenerateItemRandomBonusListId(uint32 item_id)
     if (!itemProto)
         return 0;
 
-    // item must have one from this field values not null if it can have random enchantments
-    if (!itemProto->RandomBonusListTemplateId)
+    // set items (class sets, dungeon sets...) keep their fixed stats and set bonuses
+    if (itemProto->GetItemSet() != 0)
         return 0;
 
-    auto tab = _storage.find(itemProto->RandomBonusListTemplateId);
-    if (tab == _storage.end())
+    uint32 quality = itemProto->GetQuality();
+    if (quality == ITEM_QUALITY_UNCOMMON)
     {
-        TC_LOG_ERROR("sql.sql", "Item RandomBonusListTemplateId id #{} used in `item_template_addon` but it does not have records in `item_random_bonus_list_template` table.", itemProto->RandomBonusListTemplateId);
-        return 0;
+        // green items: item_template_addon random suffix pool, filtered / weighted by the item's own stats or armor/weapon type
+        // item must have one from this field values not null if it can have random enchantments
+        if (!itemProto->RandomBonusListTemplateId)
+            return 0;
+
+        auto tab = _storage.find(itemProto->RandomBonusListTemplateId);
+        if (tab == _storage.end())
+        {
+            TC_LOG_ERROR("sql.sql", "Item RandomBonusListTemplateId id #{} used in `item_template_addon` but it does not have records in `item_random_bonus_list_template` table.", itemProto->RandomBonusListTemplateId);
+            return 0;
+        }
+
+        ItemRandomBonusListId selectedList = SelectSuffixFromPool(tab->second, itemProto);
+        if (!selectedList)
+            return 0;
+
+        int32 suffixId = GetSuffixId(selectedList);
+        if (suffixId >= 0)
+            if (auto greenItr = _greenListBySuffix.find(suffixId); greenItr != _greenListBySuffix.end())
+                return uint32(greenItr->second);
+
+        return selectedList;
     }
 
-    return *Trinity::Containers::SelectRandomWeightedContainerElement(tab->second.BonusListIDs, std::span(tab->second.Chances));
+    if (quality != ITEM_QUALITY_RARE && quality != ITEM_QUALITY_EPIC)
+        return 0;
+
+    // non-set blue / purple equipment: roll a scaled copy of the random suffix (strength from RandomSuffix.*Strength)
+    if (!itemProto->IsArmor() && !itemProto->IsWeapon())
+        return 0;
+
+    switch (itemProto->GetInventoryType())
+    {
+        case INVTYPE_NON_EQUIP:
+        case INVTYPE_BAG:
+        case INVTYPE_AMMO:
+        case INVTYPE_QUIVER:
+        case INVTYPE_TABARD:
+        case INVTYPE_PROFESSION_TOOL:
+        case INVTYPE_PROFESSION_GEAR:
+            return 0;
+        default:
+            break;
+    }
+
+    RandomBonusListIds const& scaledPool = _scaledPools[quality == ITEM_QUALITY_RARE ? 1 : 2];
+    if (scaledPool.BonusListIDs.empty())
+        return 0;
+
+    return SelectSuffixFromPool(scaledPool, itemProto);
 }
 
 float GetRandomPropertyPoints(uint32 itemLevel, uint32 quality, uint32 inventoryType, uint32 /*subClass*/)
