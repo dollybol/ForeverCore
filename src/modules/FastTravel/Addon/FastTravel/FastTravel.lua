@@ -210,15 +210,26 @@ local function EnsurePin(nodeId)
     local pin = pinsByNode[nodeId]
     if pin then return pin end
     if not WorldMapFrame then return nil end
-    pin = CreateFrame("Button", nil, WorldMapFrame)
-    pin:SetSize(24, 24)
+    pin = CreateFrame("Button", nil, WorldMapFrame, "BackdropTemplate")
+    pin:SetSize(17, 17)
     pin:SetFrameStrata("TOOLTIP")
     pin:SetFrameLevel(1000)
     pin:EnableMouse(true)
     pin:RegisterForClicks("AnyUp")
     pin:SetAlpha(1)
+    if pin.SetBackdrop then
+        pin:SetBackdrop({
+            bgFile = "Interface\\Buttons\\WHITE8X8",
+            edgeFile = "Interface\\Buttons\\WHITE8X8",
+            tile = false, edgeSize = 1,
+            insets = { left = 1, right = 1, top = 1, bottom = 1 },
+        })
+        pin:SetBackdropColor(0.05, 0.04, 0.03, 0.75)
+        pin:SetBackdropBorderColor(0.92, 0.74, 0.28, 0.95)
+    end
     local icon = pin:CreateTexture(nil, "ARTWORK")
-    icon:SetAllPoints(pin)
+    icon:SetSize(13, 13)
+    icon:SetPoint("CENTER", 0, 0)
     local _, faction = UnitFactionGroup and UnitFactionGroup("player")
     icon:SetTexture(faction == "Horde" and "Interface\\Icons\\Ability_Mount_Wyvern_01"
         or "Interface\\Icons\\Ability_Mount_Gryphon_01")
@@ -226,6 +237,7 @@ local function EnsurePin(nodeId)
     pin.icon = icon
     pin:SetScript("OnEnter", function(self)
         self:SetAlpha(1)
+        if self.SetBackdropBorderColor then self:SetBackdropBorderColor(1, 0.9, 0.45, 1) end
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
         GameTooltip:ClearLines()
         GameTooltip:AddLine(self.nodeName or "", 1, 0.82, 0.2)
@@ -233,6 +245,7 @@ local function EnsurePin(nodeId)
         GameTooltip:Show()
     end)
     pin:SetScript("OnLeave", function(self)
+        if self.SetBackdropBorderColor then self:SetBackdropBorderColor(0.92, 0.74, 0.28, 0.95) end
         GameTooltip:Hide()
     end)
     pin:SetScript("OnClick", function(self)
