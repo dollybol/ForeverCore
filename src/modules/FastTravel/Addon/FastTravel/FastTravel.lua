@@ -22,6 +22,7 @@ local L = isCN and {
     cooldown = "传送冷却中，请稍候。",
     failed = "传送失败：%s",
     done = "已传送至 %s",
+    noLocalFlightPoints = "当前大陆没有飞行点，可切换到其他大陆地图查看传送点（固定 %s）。",
 } or {
     title = "Fast Travel",
     confirm = "Teleport",
@@ -39,6 +40,7 @@ local L = isCN and {
     cooldown = "Please wait before travelling again.",
     failed = "Teleport failed: %s",
     done = "Travelled to %s",
+    noLocalFlightPoints = "There are no flight points on this continent. Switch to another continent's map to view destinations (flat %s).",
 }
 
 if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
@@ -56,6 +58,16 @@ local pins = {}
 local pinsByNode = {}
 local selected = nil
 local dialog = nil
+local positionedCount = 0
+local hintShownForMap = nil
+
+local function FirstNodeCost()
+    if not pending then return 0 end
+    for _, node in pairs(pending.nodes) do
+        return node.cost or 0
+    end
+    return 0
+end
 
 local function Out(text)
     if DEFAULT_CHAT_FRAME then DEFAULT_CHAT_FRAME:AddMessage("|cff33ff99FastTravel|r: " .. tostring(text)) end
@@ -167,6 +179,17 @@ ev:SetScript("OnUpdate", function()
                 PositionPins()
             end
         end
+        if altVisible and WorldMapFrame and WorldMapFrame:IsShown() then
+            local mapId = WorldMapFrame.GetMapID and WorldMapFrame:GetMapID() or nil
+            if pending and pending.done and positionedCount == 0 and next(pending.nodes) ~= nil then
+                if hintShownForMap ~= mapId then
+                    hintShownForMap = mapId
+                    Out(string.format(L.noLocalFlightPoints, FormatMoney(FirstNodeCost())))
+                end
+            elseif positionedCount > 0 then
+                hintShownForMap = nil
+            end
+        end
     end
 end)
 
@@ -262,7 +285,7 @@ local lastGeom = nil
 -- Repositions visible pins only; never hides/shows them, so an in-progress Alt+click is not cancelled.
 function PositionPins()
     if not WorldMapFrame or not WorldMapFrame:IsShown() or not altVisible then return end
-    if not pending or not pending.done then return end
+    if not pending or not pending.done then positionedCount = 0; return end
     local mapId = WorldMapFrame.GetMapID and WorldMapFrame:GetMapID() or nil
     local canvas = WorldMapFrame.ScrollContainer and (WorldMapFrame.ScrollContainer.Child or WorldMapFrame.ScrollContainer)
     if not mapId or not canvas then return end
@@ -280,6 +303,7 @@ function PositionPins()
         wmScale, cScale, cLeftScreen, cTopScreen, cWidthScreen, cHeightScreen)
     if geom == lastGeom then return end
     lastGeom = geom
+    positionedCount = 0
     for id, node in pairs(pending.nodes) do
         local px, py = NodePosition(node, mapId)
         if px and py then
@@ -293,6 +317,7 @@ function PositionPins()
                 pin.nodeName = node.name
                 pin.nodeCost = node.cost
                 pin:Show()
+                positionedCount = positionedCount + 1
             end
         end
     end

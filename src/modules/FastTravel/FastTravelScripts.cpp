@@ -54,10 +54,21 @@ std::string NodeName(TaxiNodesEntry const* node, Player const* player)
     return "Flight Point";
 }
 
+// Maps without any flight network node (custom zones such as the Skyborne starter island) have no local origin.
+// When the current continent has no flight point at all, every destination costs the same flat fee instead of a route fare.
+constexpr uint32 NO_LOCAL_FLIGHT_POINT_FEE = 10000; // 1 gold
+
 uint32 GetNearestNode(Player const* player)
 {
     return sObjectMgr->GetNearestTaxiNode(player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(),
         player->GetMapId(), player->GetTeam());
+}
+
+std::string CurrentLocationName(Player const* player)
+{
+    if (player->GetSession()->GetSessionDbcLocale() == LOCALE_zhCN)
+        return "当前位置";
+    return "Current Location";
 }
 
 // Exact flight master fare: sum of TaxiPath.Cost on the shortest node route.
@@ -129,21 +140,35 @@ private:
         std::string prefix = "H|" + seq + "|";
         uint32 origin = GetNearestNode(player);
         TaxiNodesEntry const* originNode = sTaxiNodesStore.LookupEntry(origin);
-        SendAddonLine(player, prefix + std::to_string(origin) + "|" + NodeName(originNode, player));
+        std::string originName = origin ? NodeName(originNode, player) : CurrentLocationName(player);
+        SendAddonLine(player, prefix + std::to_string(origin) + "|" + originName);
 
-        for (TaxiNodesEntry const* node : sTaxiNodesStore)
+        bool instanceBlocked = !origin && sConfigMgr->GetBoolDefault("FastTravel.BlockInInstance", true) &&
+            (player->GetMap()->IsDungeon() || player->GetMap()->IsRaid() || player->GetMap()->IsBattlegroundOrArena());
+
+        if (!instanceBlocked)
         {
-            if (!node || !node->IsPartOfTaxiNetwork())
-                continue;
-            if (!player->m_taxi.IsTaximaskNodeKnown(node->ID))
-                continue;
+            for (TaxiNodesEntry const* node : sTaxiNodesStore)
+            {
+                if (!node || !node->IsPartOfTaxiNetwork())
+                    continue;
+                if (!player->m_taxi.IsTaximaskNodeKnown(node->ID))
+                    continue;
 
-            uint32 cost = 0;
-            if (!GetRouteCost(player, origin, node->ID, cost))
-                continue;
+                uint32 cost = 0;
+                if (origin)
+                {
+                    if (!GetRouteCost(player, origin, node->ID, cost))
+                        continue;
+                }
+                else
+                {
+                    cost = NO_LOCAL_FLIGHT_POINT_FEE;
+                }
 
-            SendAddonLine(player, Trinity::StringFormat("U|{}|{}|{}|{}|{}", seq, node->ID, cost,
-                NodeName(node, player), node->ContinentID));
+                SendAddonLine(player, Trinity::StringFormat("U|{}|{}|{}|{}|{}", seq, node->ID, cost,
+                    NodeName(node, player), node->ContinentID));
+            }
         }
 
         SendAddonLine(player, "E|" + seq);
@@ -197,17 +222,19 @@ private:
         }
 
         uint32 origin = GetNearestNode(player);
-        if (!origin)
-        {
-            Reply(player, "3", "No flight point nearby.");
-            return;
-        }
-
         uint32 cost = 0;
-        if (!GetRouteCost(player, origin, nodeId, cost))
+        if (origin)
         {
-            Reply(player, "3", "No flight route available.");
-            return;
+            if (!GetRouteCost(player, origin, nodeId, cost))
+            {
+                Reply(player, "3", "No flight route available.");
+                return;
+            }
+        }
+        else
+        {
+            // No flight point on the current continent: flat fee regardless of destination.
+            cost = NO_LOCAL_FLIGHT_POINT_FEE;
         }
 
         if (!player->HasEnoughMoney(uint64(cost)))
