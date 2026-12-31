@@ -420,36 +420,39 @@ ItemRandomBonusListId GenerateItemRandomBonusListId(uint32 item_id)
         return 0;
 
     uint32 quality = itemProto->GetQuality();
-    if (quality == ITEM_QUALITY_UNCOMMON)
+    if (quality == ITEM_QUALITY_UNCOMMON && itemProto->RandomBonusListTemplateId)
     {
-        // green items: item_template_addon random suffix pool, filtered / weighted by the item's own stats or armor/weapon type
-        // item must have one from this field values not null if it can have random enchantments
-        if (!itemProto->RandomBonusListTemplateId)
-            return 0;
-
+        // green items with their own pool (item_template_addon): roll from it, filtered / weighted by the
+        // item's own stats or armor/weapon type, then map the suffix to its green scaled copy.
         auto tab = _storage.find(itemProto->RandomBonusListTemplateId);
-        if (tab == _storage.end())
+        if (tab != _storage.end())
         {
-            TC_LOG_ERROR("sql.sql", "Item RandomBonusListTemplateId id #{} used in `item_template_addon` but it does not have records in `item_random_bonus_list_template` table.", itemProto->RandomBonusListTemplateId);
-            return 0;
+            ItemRandomBonusListId selectedList = SelectSuffixFromPool(tab->second, itemProto);
+            if (selectedList)
+            {
+                int32 suffixId = GetSuffixId(selectedList);
+                if (suffixId >= 0)
+                    if (auto greenItr = _greenListBySuffix.find(suffixId); greenItr != _greenListBySuffix.end())
+                        return uint32(greenItr->second);
+
+                return selectedList;
+            }
         }
-
-        ItemRandomBonusListId selectedList = SelectSuffixFromPool(tab->second, itemProto);
-        if (!selectedList)
-            return 0;
-
-        int32 suffixId = GetSuffixId(selectedList);
-        if (suffixId >= 0)
-            if (auto greenItr = _greenListBySuffix.find(suffixId); greenItr != _greenListBySuffix.end())
-                return uint32(greenItr->second);
-
-        return selectedList;
+        // no records for the template or nothing selected: fall through to the shared green scaled pool
     }
 
-    if (quality != ITEM_QUALITY_RARE && quality != ITEM_QUALITY_EPIC)
+    // non-set equipment: green without its own pool (e.g. fixed-stat greens), blue and purple all roll a
+    // scaled copy of the random suffix (strength from RandomSuffix.*Strength): green 0, blue 1, purple 2.
+    uint32 poolIndex;
+    if (quality == ITEM_QUALITY_UNCOMMON)
+        poolIndex = 0;
+    else if (quality == ITEM_QUALITY_RARE)
+        poolIndex = 1;
+    else if (quality == ITEM_QUALITY_EPIC)
+        poolIndex = 2;
+    else
         return 0;
 
-    // non-set blue / purple equipment: roll a scaled copy of the random suffix (strength from RandomSuffix.*Strength)
     if (!itemProto->IsArmor() && !itemProto->IsWeapon())
         return 0;
 
@@ -467,7 +470,7 @@ ItemRandomBonusListId GenerateItemRandomBonusListId(uint32 item_id)
             break;
     }
 
-    RandomBonusListIds const& scaledPool = _scaledPools[quality == ITEM_QUALITY_RARE ? 1 : 2];
+    RandomBonusListIds const& scaledPool = _scaledPools[poolIndex];
     if (scaledPool.BonusListIDs.empty())
         return 0;
 
