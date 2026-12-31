@@ -3,6 +3,6 @@
 ## Notes: Boss first-kill points panel (server module CollectionPoints)
 ## Author: ForeverCore
 ## SavedVariables: CollectionPointsDB
-## Version: 1.8.0
+## Version: 1.9.0
 
 CollectionPoints.lua

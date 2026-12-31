@@ -10,6 +10,16 @@ local L = isCN and {
     tabDungeonBoss = "五人副本",
     tabRaidBoss = "团队副本",
     tabFlightPoint = "飞行点",
+    tabClassicStory = "经典剧情",
+    storyProgress = "已完成：%d/%d",
+    storyFaction = { "联盟", "部落", "通用" },
+    storyStatus = { "未开始", "进行中", "已完成" },
+    storyLevel = "等级：%d-%d 级",
+    storyStart = "起始：%s",
+    storyNpc = "NPC：%s",
+    storyMap = "地图：%s",
+    storySteps = "任务数：%d",
+    storyReward = "+%d 积分",
     taxiProgress = "解锁进度：%d/%d",
     taxiReward = "+%s 金币",
     taxiLocked = "未解锁",
@@ -35,6 +45,16 @@ local L = isCN and {
     tabDungeonBoss = "Dungeon",
     tabRaidBoss = "Raid",
     tabFlightPoint = "Flight Points",
+    tabClassicStory = "Classic Story",
+    storyProgress = "Completed: %d/%d",
+    storyFaction = { "Alliance", "Horde", "Both" },
+    storyStatus = { "Not started", "In progress", "Completed" },
+    storyLevel = "Level: %d-%d",
+    storyStart = "Start: %s",
+    storyNpc = "NPC: %s",
+    storyMap = "Map: %s",
+    storySteps = "Quests: %d",
+    storyReward = "+%d pts",
     taxiProgress = "Unlocked: %d/%d",
     taxiReward = "+%s gold",
     taxiLocked = "Locked",
@@ -132,7 +152,12 @@ local PANEL_W, PANEL_H = 996, 620
 local TAB_W, TAB_H, TAB_GAP = 172, 34, 6
 local CONTENT_W = 762
 local CARD_W, CARD_H = 146, 209
-local TAXI_CARD_H = 88
+-- Flight point and classic story cards use the same store-card art at its native
+-- ratio as the boss cards (146x209); no portrait area, text laid out in the middle.
+local TAXI_CARD_H = 126
+local STORY_CARD_W, STORY_CARD_H = 182, 178
+local STORY_CARD_GAP = 8
+local STORY_CARDS_PER_ROW = 4
 local CARD_GAP = 8
 local CARDS_PER_ROW = 5
 local HEADER_H = 28
@@ -190,6 +215,44 @@ local function StoreTex(parent, layer, key, sublevel)
     return tex
 end
 
+
+-- Nine-slice card background from the shop's 146x209 store-card art: corners keep their
+-- native size, edges and centre stretch, so cards of any width/height keep the same look
+-- without distorting the art.
+local CARD_ART_W, CARD_ART_H = 146, 209
+local CARD_CORNER = 18
+local function CardBackground(c, layer)
+    local uv = STORE_TEX.card
+    local u1, u2, v1, v2 = uv[1], uv[2], uv[3], uv[4]
+    local du, dv = u2 - u1, v2 - v1
+    local cu = du * (CARD_CORNER / CARD_ART_W)
+    local cv = dv * (CARD_CORNER / CARD_ART_H)
+    local function part(x1, x2, y1, y2)
+        local t = c:CreateTexture(nil, layer or "BACKGROUND")
+        t:SetTexture(STORE_MAIN)
+        t:SetTexCoord(x1, x2, y1, y2)
+        return t
+    end
+    local tl = part(u1, u1 + cu, v1, v1 + cv)
+    tl:SetSize(CARD_CORNER, CARD_CORNER); tl:SetPoint("TOPLEFT")
+    local tr = part(u2 - cu, u2, v1, v1 + cv)
+    tr:SetSize(CARD_CORNER, CARD_CORNER); tr:SetPoint("TOPRIGHT")
+    local bl = part(u1, u1 + cu, v2 - cv, v2)
+    bl:SetSize(CARD_CORNER, CARD_CORNER); bl:SetPoint("BOTTOMLEFT")
+    local br = part(u2 - cu, u2, v2 - cv, v2)
+    br:SetSize(CARD_CORNER, CARD_CORNER); br:SetPoint("BOTTOMRIGHT")
+    local top = part(u1 + cu, u2 - cu, v1, v1 + cv)
+    top:SetPoint("TOPLEFT", tl, "TOPRIGHT"); top:SetPoint("TOPRIGHT", tr, "TOPLEFT"); top:SetHeight(CARD_CORNER)
+    local bottom = part(u1 + cu, u2 - cu, v2 - cv, v2)
+    bottom:SetPoint("BOTTOMLEFT", bl, "BOTTOMRIGHT"); bottom:SetPoint("BOTTOMRIGHT", br, "BOTTOMLEFT"); bottom:SetHeight(CARD_CORNER)
+    local left = part(u1, u1 + cu, v1 + cv, v2 - cv)
+    left:SetPoint("TOPLEFT", tl, "BOTTOMLEFT"); left:SetPoint("BOTTOMLEFT", bl, "TOPLEFT"); left:SetWidth(CARD_CORNER)
+    local right = part(u2 - cu, u2, v1 + cv, v2 - cv)
+    right:SetPoint("TOPRIGHT", tr, "BOTTOMRIGHT"); right:SetPoint("BOTTOMRIGHT", br, "TOPRIGHT"); right:SetWidth(CARD_CORNER)
+    local center = part(u1 + cu, u2 - cu, v1 + cv, v2 - cv)
+    center:SetPoint("TOPLEFT", tl, "BOTTOMRIGHT"); center:SetPoint("BOTTOMRIGHT", br, "TOPLEFT")
+end
+
 -- Some font objects used by Blizzard_StoreUI may not be initialized when this add-on builds its UI.
 local function SafeFont(parent, preferred, fallback)
     local ok, fs = pcall(parent.CreateFontString, parent, nil, "OVERLAY", preferred)
@@ -224,7 +287,7 @@ local function SendQuery()
         return
     end
     local seq = string.format("%x%04x", math.floor(GetTime and GetTime() or 0) % 0xffffff, math.random(0, 0xffff))
-    pending = { seq = seq, expires = (GetTime and GetTime() or 0) + 8, instances = {}, order = {}, total = { balance = "?", earned = "?" }, clearByKey = {}, taxiNodes = {} }
+    pending = { seq = seq, expires = (GetTime and GetTime() or 0) + 8, instances = {}, order = {}, total = { balance = "?", earned = "?" }, clearByKey = {}, taxiNodes = {}, stories = {}, storyOrder = {} }
     local channel, me = SelfChannel()
     local ok, res = pcall(send, PREFIX, "Q|" .. seq, channel, me)
     if not ok then
@@ -252,7 +315,7 @@ local function InstanceData(key)
 end
 
 local function OnLine(text)
-    local tag, seq, a, b, c, d, e = strsplit("|", text)
+    local tag, seq, a, b, c, d, e, g, h, i, j, k, l, m = strsplit("|", text)
     if not seq or not pending or seq ~= pending.seq then return end
     if tag == "T" then
         pending.total.balance = a or "?"
@@ -275,6 +338,24 @@ local function OnLine(text)
         local id = tonumber(a)
         if id and pending.taxiNodes then
             pending.taxiNodes[id] = { id = id, continent = tonumber(b) or 0, name = Sanitize(c), earned = (d == "1") }
+        end
+    elseif tag == "S" then
+        if a and pending.stories then
+            pending.stories[a] = {
+                key = a,
+                name = Sanitize(b),
+                startName = Sanitize(c),
+                startNpc = Sanitize(d),
+                startMap = Sanitize(e),
+                minLevel = tonumber(g) or 1,
+                maxLevel = tonumber(h) or 0,
+                faction = tonumber(i) or 2,
+                steps = tonumber(j) or 0,
+                status = tonumber(k) or 0,
+                rewardPoints = tonumber(l) or 0,
+                claimed = (m == "1"),
+            }
+            pending.storyOrder[#pending.storyOrder + 1] = a
         end
     elseif tag == "E" then
         pending.done = true
@@ -363,8 +444,7 @@ local function EnsureCard(f)
         c = CreateFrame("Frame", nil, f.content)
         c:SetSize(CARD_W, CARD_H)
 
-        local cardBg = StoreTex(c, "BACKGROUND", "card")
-        cardBg:SetAllPoints(c)
+        CardBackground(c)
 
         -- icon (flat by default) and gold frame shared by the lazy 3D boss model
         local icon = c:CreateTexture(nil, "ARTWORK")
@@ -434,8 +514,7 @@ local function EnsureTaxiCard(f)
     if not c then
         c = CreateFrame("Frame", nil, f.content)
         c:SetSize(CARD_W, TAXI_CARD_H)
-        local bg = StoreTex(c, "BACKGROUND", "card")
-        bg:SetAllPoints(c)
+        CardBackground(c)
         local selected = StoreTex(c, "ARTWORK", "cardSelected", 1)
         selected:SetAllPoints(c)
         selected:SetBlendMode("ADD")
@@ -447,21 +526,107 @@ local function EnsureTaxiCard(f)
         dark:Hide()
         c.dark = dark
         local name = SafeFont(c, "GameFontNormalMed3", "GameFontNormalSmall")
-        name:SetPoint("TOP", c, "TOP", 0, -14)
-        name:SetSize(CARD_W - 12, 30)
+        name:SetPoint("TOP", c, "TOP", 0, -16)
+        name:SetWidth(CARD_W - 16)
         name:SetJustifyH("CENTER")
         name:SetJustifyV("TOP")
         c.name = name
         local pts = SafeFont(c, "GameFontNormalMed2", "GameFontNormalSmall")
-        pts:SetPoint("TOP", c, "TOP", 0, -46)
-        pts:SetWidth(CARD_W - 12)
+        pts:SetPoint("BOTTOM", c, "BOTTOM", 0, 36)
+        pts:SetWidth(CARD_W - 16)
         pts:SetJustifyH("CENTER")
         c.points = pts
         local status = SafeFont(c, "GameFontNormalSmall2", "GameFontNormalSmall")
-        status:SetPoint("TOP", c, "TOP", 0, -66)
-        status:SetWidth(CARD_W - 12)
+        status:SetPoint("BOTTOM", c, "BOTTOM", 0, 14)
+        status:SetWidth(CARD_W - 16)
         status:SetJustifyH("CENTER")
         c.status = status
+        local hover = StoreTex(c, "ARTWORK", "cardHover", 2)
+        hover:SetAllPoints(c)
+        hover:SetBlendMode("ADD")
+        hover:Hide()
+        c.hover = hover
+        c:SetScript("OnEnter", function(self) self.hover:Show() end)
+        c:SetScript("OnLeave", function(self) self.hover:Hide() end)
+        f.cards[i] = c
+    end
+    c:Show()
+    return c
+end
+
+-- Compact card for classic story chains: name, level, faction, status, steps and reward.
+local function EnsureStoryCard(f)
+    f.cardIdx = f.cardIdx + 1
+    local i = f.cardIdx
+    local c = f.cards[i]
+    if not c then
+        c = CreateFrame("Frame", nil, f.content)
+        c:SetSize(STORY_CARD_W, STORY_CARD_H)
+        CardBackground(c)
+        local selected = StoreTex(c, "ARTWORK", "cardSelected", 1)
+        selected:SetAllPoints(c)
+        selected:SetBlendMode("ADD")
+        selected:Hide()
+        c.selected = selected
+        local dark = Solid(c:CreateTexture(nil, "ARTWORK", nil, 2))
+        dark:SetAllPoints(c)
+        dark:SetVertexColor(0, 0, 0, 0.45)
+        dark:Hide()
+        c.dark = dark
+        local name = SafeFont(c, "GameFontNormalMed3", "GameFontNormalSmall")
+        name:SetPoint("TOP", c, "TOP", 0, -16)
+        name:SetWidth(STORY_CARD_W - 16)
+        name:SetJustifyH("CENTER")
+        name:SetJustifyV("TOP")
+        c.name = name
+        -- Fixed offsets leave room for a two-line title without overlapping the lines below.
+        local levelFaction = SafeFont(c, "GameFontHighlightSmall", "GameFontNormalSmall")
+        levelFaction:SetPoint("TOP", c, "TOP", 0, -70)
+        levelFaction:SetWidth(STORY_CARD_W - 16)
+        levelFaction:SetJustifyH("CENTER")
+        c.levelFaction = levelFaction
+        local steps = SafeFont(c, "GameFontHighlightSmall", "GameFontNormalSmall")
+        steps:SetPoint("TOP", c, "TOP", 0, -90)
+        steps:SetWidth(STORY_CARD_W - 16)
+        steps:SetJustifyH("CENTER")
+        c.steps = steps
+        local reward = SafeFont(c, "GameFontNormalMed2", "GameFontNormalSmall")
+        reward:SetPoint("BOTTOM", c, "BOTTOM", 0, 36)
+        reward:SetWidth(STORY_CARD_W - 16)
+        reward:SetJustifyH("CENTER")
+        c.reward = reward
+        local status = SafeFont(c, "GameFontNormalSmall2", "GameFontNormalSmall")
+        status:SetPoint("BOTTOM", c, "BOTTOM", 0, 14)
+        status:SetWidth(STORY_CARD_W - 16)
+        status:SetJustifyH("CENTER")
+        c.status = status
+        local hover = StoreTex(c, "ARTWORK", "cardHover", 2)
+        hover:SetAllPoints(c)
+        hover:SetBlendMode("ADD")
+        hover:Hide()
+        c.hover = hover
+        c:SetScript("OnEnter", function(self)
+            self.hover:Show()
+            local node = self.storyNode
+            if not node then return end
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:ClearLines()
+            GameTooltip:AddLine(node.name or "", 1, 0.82, 0.2)
+            if node.startMap and node.startMap ~= "" then
+                GameTooltip:AddLine(string.format(L.storyMap, node.startMap), 1, 1, 1)
+            end
+            if node.startName and node.startName ~= "" then
+                GameTooltip:AddLine(string.format(L.storyStart, node.startName), 1, 1, 1)
+            end
+            if node.startNpc and node.startNpc ~= "" then
+                GameTooltip:AddLine(string.format(L.storyNpc, node.startNpc), 1, 1, 1)
+            end
+            GameTooltip:Show()
+        end)
+        c:SetScript("OnLeave", function(self)
+            self.hover:Hide()
+            GameTooltip:Hide()
+        end)
         f.cards[i] = c
     end
     c:Show()
@@ -560,7 +725,7 @@ local function EnsurePanel()
 
     -- account balance below the title bar on the left, inside leftDisplay so the inset does not cover it
     local points = SafeFont(leftDisplay, "GameFontNormalLarge2", "GameFontNormalLarge")
-    points:SetPoint("TOPLEFT", leftDisplay, "TOPLEFT", 10, -10)
+    points:SetPoint("TOPLEFT", leftDisplay, "TOPLEFT", 12, -22)
     points:SetJustifyH("LEFT")
     points:SetText(string.format(L.pointsCaption, "—"))
     f.pointsText = points
@@ -1039,9 +1204,13 @@ local function EnsurePanel()
                     if node.earned then
                         card.name:SetTextColor(1, 1, 1)
                         card.status:SetTextColor(0.42, 1, 0.48)
+                        card.selected:Show()
+                        card.dark:Hide()
                     else
                         card.name:SetTextColor(0.78, 0.72, 0.62)
                         card.status:SetTextColor(0.65, 0.60, 0.52)
+                        card.selected:Hide()
+                        card.dark:Show()
                     end
                 end
                 if lastSuffix ~= nil then
@@ -1054,8 +1223,154 @@ local function EnsurePanel()
         return page
     end
 
+    local function CreateStoryPage(key, caption, kind)
+        local page = f:AddPage(key, caption)
+        page.kind = kind
+
+        local progress = SafeFont(page, "GameFontNormalMed2", "GameFontNormal")
+        progress:SetPoint("TOPLEFT", page, "TOPLEFT", 8, -6)
+        progress:SetWidth(200)
+        progress:SetJustifyH("LEFT")
+        progress:SetTextColor(1, 0.82, 0.2)
+        page.progress = progress
+
+        local status = SafeFont(page, "GameFontHighlightSmall2", "GameFontNormalSmall")
+        status:SetPoint("TOPLEFT", page, "TOPLEFT", 214, -7)
+        status:SetWidth(CONTENT_W - 222)
+        status:SetJustifyH("LEFT")
+        page.status = status
+
+        local headerLine = StoreTex(page, "ARTWORK", "receiptLine")
+        headerLine:SetHeight(3)
+        headerLine:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -28)
+        headerLine:SetPoint("TOPRIGHT", page, "TOPRIGHT", -18, -28)
+
+        local scroll = CreateFrame("ScrollFrame", "CollectionPointsScroll_" .. key, page, "UIPanelScrollFrameTemplate")
+        scroll:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -34)
+        scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", -18, 0)
+        local content = CreateFrame("Frame", nil, scroll)
+        content:SetSize(CONTENT_W, 20)
+        scroll:SetScrollChild(content)
+        page.scroll = scroll
+        page.content = content
+        page.cards = {}
+        page.bars = {}
+        page.subs = {}
+        page.cardIdx = 0
+        page.barIdx = 0
+        page.subIdx = 0
+        page.UpdateModels = function() end
+
+        local function ScrollBy(delta)
+            if scroll.UpdateScrollChildRect then scroll:UpdateScrollChildRect() end
+            local max = scroll:GetVerticalScrollRange() or 0
+            local v = (scroll:GetVerticalScroll() or 0) - delta * 72
+            if v < 0 then v = 0 end
+            if v > max then v = max end
+            scroll:SetVerticalScroll(v)
+        end
+        page:EnableMouseWheel(true)
+        page:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+        scroll:EnableMouseWheel(true)
+        scroll:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+        content:EnableMouseWheel(true)
+        content:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+
+        local function Clear()
+            for i = 1, #page.cards do page.cards[i]:Hide() end
+            page.cardIdx = 0
+            content:SetHeight(20)
+        end
+
+        function page:Render()
+            Clear()
+            panel:UpdatePoints()
+            panel:UpdateProgress(self.kind)
+            if not pending then
+                self.status:SetText(L.noData)
+                return
+            end
+            if pending.disabled then
+                self.status:SetText(L.disabled)
+                return
+            end
+            if not pending.done then
+                if pending.expires > 0 and (GetTime and GetTime() or 0) > pending.expires then
+                    pending = nil
+                    panel:UpdateProgress(self.kind)
+                    self.status:SetText(L.timeout)
+                    return
+                end
+                self.status:SetText("...")
+                return
+            end
+            self.status:SetText("")
+
+            local idx = 0
+            for _, skey in ipairs(pending.storyOrder or {}) do
+                local node = pending.stories[skey]
+                if node then
+                    local col = idx % STORY_CARDS_PER_ROW
+                    local row = math.floor(idx / STORY_CARDS_PER_ROW)
+                    local card = EnsureStoryCard(self)
+                    card:SetPoint("TOPLEFT", content, "TOPLEFT",
+                        col * (STORY_CARD_W + STORY_CARD_GAP), -row * (STORY_CARD_H + STORY_CARD_GAP))
+                    card.name:SetText(node.name)
+                    local factionName = L.storyFaction[node.faction + 1] or L.storyFaction[3]
+                    local maxLv = (node.maxLevel and node.maxLevel > 0) and node.maxLevel or node.minLevel
+                    card.storyNode = node
+                    card.levelFaction:SetText(string.format(L.storyLevel, node.minLevel, maxLv) .. "  " .. factionName)
+                    card.status:SetText(L.storyStatus[node.status + 1] or L.storyStatus[1])
+                    if node.status == 2 then
+                        card.status:SetTextColor(0.42, 1, 0.48)
+                        card.name:SetTextColor(1, 1, 1)
+                        card.selected:Show()
+                        card.dark:Hide()
+                    elseif node.status == 1 then
+                        card.status:SetTextColor(1, 0.82, 0.2)
+                        card.name:SetTextColor(1, 0.94, 0.75)
+                        card.selected:Hide()
+                        card.dark:Hide()
+                    else
+                        card.status:SetTextColor(0.65, 0.60, 0.52)
+                        card.name:SetTextColor(0.78, 0.72, 0.62)
+                        card.selected:Hide()
+                        card.dark:Show()
+                    end
+                    card.steps:SetText(string.format(L.storySteps, node.steps))
+                    card.steps:SetTextColor(0.72, 0.72, 0.78)
+                    card.reward:SetText(string.format(L.storyReward, node.rewardPoints))
+                    card.reward:SetTextColor(1, 0.82, 0.2)
+                    idx = idx + 1
+                end
+            end
+            local rows = math.ceil(idx / STORY_CARDS_PER_ROW)
+            content:SetHeight(math.max(rows * (STORY_CARD_H + STORY_CARD_GAP) + 4, 20))
+            if scroll.UpdateScrollChildRect then scroll:UpdateScrollChildRect() end
+        end
+        return page
+    end
+
     -- progress for the given kind: killed / total bosses (raids follow the current reset period)
     function f:UpdateProgress(kind)
+        if kind == 3 then
+            local done, total = 0, 0
+            if pending and pending.done and pending.storyOrder then
+                for _, key in ipairs(pending.storyOrder) do
+                    local node = pending.stories[key]
+                    if node then
+                        total = total + 1
+                        if node.status == 2 then done = done + 1 end
+                    end
+                end
+            end
+            for _, t in ipairs(self.tabs) do
+                if t.page.kind == kind and t.page.progress then
+                    t.page.progress:SetText(string.format(L.storyProgress, done, total))
+                end
+            end
+            return
+        end
         local done, total = 0, 0
         if pending and pending.done then
             if kind == 2 then
@@ -1083,6 +1398,7 @@ local function EnsurePanel()
     end
 
     f.taxiPage = CreateTaxiPage("flightpoint", L.tabFlightPoint, 2)
+    f.storyPage = CreateStoryPage("classicstory", L.tabClassicStory, 3)
     f.dungeonPage = CreateBossPage("dungeonboss", L.tabDungeonBoss, 0)
     f.raidPage = CreateBossPage("raidboss", L.tabRaidBoss, 1)
 

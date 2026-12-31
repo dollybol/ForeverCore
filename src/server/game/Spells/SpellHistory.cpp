@@ -1171,6 +1171,14 @@ void SpellHistory::GetCooldownDurations(SpellInfo const* spellInfo, uint32 itemI
         tmpCategoryCooldown = Milliseconds(spellInfo->CategoryRecoveryTime);
     }
 
+    // Custom realm rule: Hearthstone (spell 8690) has no cooldown.
+    if (spellInfo->Id == 8690)
+    {
+        tmpCooldown = Duration::zero();
+        tmpCategoryId = 0;
+        tmpCategoryCooldown = Duration::zero();
+    }
+
     if (cooldown)
         *cooldown = tmpCooldown;
     if (categoryId)

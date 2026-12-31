@@ -17,6 +17,7 @@
 #include "InstanceResetSchedule.h"
 #include "Log.h"
 #include "Map.h"
+#include "ObjectMgr.h"
 #include "Player.h"
 #include "RBAC.h"
 #include "StringFormat.h"
@@ -71,6 +72,30 @@ struct CollectionSettings
     uint32 TaxiNodeRewardCopper = 10000;   // 1 gold per discovered faction flight point (per character)
 };
 
+struct StoryChain
+{
+    std::string Key;
+    std::string Name;
+    uint8 Faction = 2;          // 0 = Alliance, 1 = Horde, 2 = Both
+    uint8 MinLevel = 1;
+    uint8 MaxLevel = 60;
+    uint8 Steps = 0;
+    uint32 RewardPoints = 10;
+    uint32 StartQuestID = 0;
+    std::string StartNpc;
+    std::string StartMap;
+    int32 Ordering = 0;
+    bool Enabled = true;
+    std::vector<uint32> Quests;
+    std::set<uint32> Finals;
+};
+
+struct AccountQuestState
+{
+    std::set<uint32> Completed;
+    std::set<uint32> Active;
+};
+
 class CollectionPointsMgr
 {
 public:
@@ -121,6 +146,37 @@ public:
             "`ClaimedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
             "PRIMARY KEY (`Guid`,`TaxiNodeID`)"
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        WorldDatabase.DirectPExecute(
+            "CREATE TABLE IF NOT EXISTS `collection_points_story` ("
+            "`ChainKey` VARCHAR(32) NOT NULL,"
+            "`Name` VARCHAR(64) NOT NULL,"
+            "`Faction` TINYINT UNSIGNED NOT NULL DEFAULT 2,"
+            "`MinLevel` TINYINT UNSIGNED NOT NULL DEFAULT 1,"
+            "`MaxLevel` TINYINT UNSIGNED NOT NULL DEFAULT 60,"
+            "`Steps` TINYINT UNSIGNED NOT NULL DEFAULT 0,"
+            "`RewardPoints` INT UNSIGNED NOT NULL DEFAULT 10,"
+            "`StartQuestID` INT UNSIGNED NOT NULL DEFAULT 0,"
+            "`StartNpc` VARCHAR(128) NOT NULL DEFAULT '',"
+            "`StartMap` VARCHAR(64) NOT NULL DEFAULT '',"
+            "`Ordering` INT NOT NULL DEFAULT 0,"
+            "`Enabled` TINYINT UNSIGNED NOT NULL DEFAULT 1,"
+            "PRIMARY KEY (`ChainKey`)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        WorldDatabase.DirectPExecute(
+            "CREATE TABLE IF NOT EXISTS `collection_points_story_quest` ("
+            "`ChainKey` VARCHAR(32) NOT NULL,"
+            "`QuestID` INT UNSIGNED NOT NULL,"
+            "`IsFinal` TINYINT UNSIGNED NOT NULL DEFAULT 0,"
+            "PRIMARY KEY (`ChainKey`,`QuestID`)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        CharacterDatabase.DirectPExecute(
+            "CREATE TABLE IF NOT EXISTS `collection_points_story` ("
+            "`AccountID` INT UNSIGNED NOT NULL,"
+            "`ChainKey` VARCHAR(32) NOT NULL,"
+            "`Points` INT UNSIGNED NOT NULL DEFAULT 0,"
+            "`ClaimedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+            "PRIMARY KEY (`AccountID`,`ChainKey`)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
     }
 
     void LoadTables()
@@ -129,6 +185,8 @@ public:
         _instanceOrder.clear();
         _bosses.clear();
         _bossByEntry.clear();
+        _stories.clear();
+        _storyOrder.clear();
 
         if (QueryResult result = WorldDatabase.Query(
             "SELECT InstanceKey, Name, Kind, ResetInterval, ClearBonus, Ordering FROM collection_points_instance WHERE Enabled = 1 ORDER BY Ordering, InstanceKey"))
@@ -176,8 +234,50 @@ public:
             } while (result->NextRow());
         }
 
-        TC_LOG_INFO("module.collectionpoints", "Loaded {} collection point instances and {} bosses (enabled={})",
-            _instances.size(), _bosses.size(), _settings.Enabled);
+        if (QueryResult result = WorldDatabase.Query(
+            "SELECT ChainKey, Name, Faction, MinLevel, MaxLevel, Steps, RewardPoints, StartQuestID, StartNpc, StartMap, Ordering FROM collection_points_story WHERE Enabled = 1 ORDER BY Ordering, ChainKey"))
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+                StoryChain chain;
+                chain.Key = fields[0].GetString();
+                chain.Name = Sanitize(fields[1].GetString());
+                chain.Faction = fields[2].GetUInt8();
+                chain.MinLevel = fields[3].GetUInt8();
+                chain.MaxLevel = fields[4].GetUInt8();
+                chain.Steps = fields[5].GetUInt8();
+                chain.RewardPoints = fields[6].GetUInt32();
+                chain.StartQuestID = fields[7].GetUInt32();
+                chain.StartNpc = Sanitize(fields[8].GetString());
+                chain.StartMap = Sanitize(fields[9].GetString());
+                chain.Ordering = fields[10].GetInt32();
+                if (chain.Key.empty() || _stories.count(chain.Key))
+                    continue;
+                _stories.emplace(chain.Key, chain);
+                _storyOrder.push_back(chain.Key);
+            } while (result->NextRow());
+        }
+
+        if (QueryResult result = WorldDatabase.Query("SELECT ChainKey, QuestID, IsFinal FROM collection_points_story_quest"))
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+                std::string key = fields[0].GetString();
+                uint32 questId = fields[1].GetUInt32();
+                bool isFinal = fields[2].GetUInt8() != 0;
+                auto itr = _stories.find(key);
+                if (itr == _stories.end())
+                    continue;
+                itr->second.Quests.push_back(questId);
+                if (isFinal)
+                    itr->second.Finals.insert(questId);
+            } while (result->NextRow());
+        }
+
+        TC_LOG_INFO("module.collectionpoints", "Loaded {} collection point instances, {} bosses and {} story chains (enabled={})",
+            _instances.size(), _bosses.size(), _stories.size(), _settings.Enabled);
     }
 
     CollectionSettings const& Settings() const { return _settings; }
@@ -309,6 +409,120 @@ public:
         }
     }
 
+    AccountQuestState GetAccountQuestState(uint32 accountId) const
+    {
+        AccountQuestState state;
+        if (!accountId)
+            return state;
+
+        std::vector<uint32> guids;
+        if (QueryResult result = CharacterDatabase.PQuery("SELECT guid FROM characters WHERE account = {}", accountId))
+        {
+            do
+                guids.push_back((*result)[0].GetUInt32());
+            while (result->NextRow());
+        }
+        if (guids.empty())
+            return state;
+
+        std::string list;
+        for (uint32 guid : guids)
+        {
+            if (!list.empty())
+                list += ",";
+            list += std::to_string(guid);
+        }
+
+        if (QueryResult result = CharacterDatabase.Query(("SELECT quest FROM character_queststatus_rewarded WHERE guid IN (" + list + ")").c_str()))
+        {
+            do
+                state.Completed.insert((*result)[0].GetUInt32());
+            while (result->NextRow());
+        }
+        if (QueryResult result = CharacterDatabase.Query(("SELECT quest FROM character_queststatus WHERE guid IN (" + list + ") AND status IN (1,3)").c_str()))
+        {
+            do
+            {
+                uint32 questId = (*result)[0].GetUInt32();
+                if (!state.Completed.count(questId))
+                    state.Active.insert(questId);
+            } while (result->NextRow());
+        }
+        return state;
+    }
+
+    static bool IsStoryCompleted(StoryChain const& chain, AccountQuestState const& state)
+    {
+        for (uint32 finalQuest : chain.Finals)
+            if (state.Completed.count(finalQuest))
+                return true;
+        return false;
+    }
+
+    static bool IsStoryActive(StoryChain const& chain, AccountQuestState const& state)
+    {
+        for (uint32 questId : chain.Quests)
+            if (state.Active.count(questId) || state.Completed.count(questId))
+                return true;
+        return false;
+    }
+
+    bool HasStoryClaim(uint32 accountId, std::string const& key) const
+    {
+        return CharacterDatabase.PQuery(
+            "SELECT 1 FROM collection_points_story WHERE AccountID = {} AND ChainKey = '{}'", accountId, key) != nullptr;
+    }
+
+    void GrantPendingStoryRewards(Player* player)
+    {
+        if (!_settings.Enabled || !player || !player->GetSession() || _stories.empty())
+            return;
+        uint32 accountId = player->GetSession()->GetAccountId();
+        if (!accountId)
+            return;
+
+        AccountQuestState state = GetAccountQuestState(accountId);
+        for (std::string const& key : _storyOrder)
+        {
+            StoryChain const& chain = _stories.at(key);
+            if (!IsStoryCompleted(chain, state))
+                continue;
+            if (HasStoryClaim(accountId, chain.Key))
+                continue;
+
+            CharacterDatabase.DirectPExecute(
+                "INSERT IGNORE INTO collection_points_story (AccountID, ChainKey, Points) VALUES ({}, '{}', {})",
+                accountId, chain.Key, chain.RewardPoints);
+            AddBalance(accountId, chain.RewardPoints);
+
+            ChatHandler(player->GetSession()).SendSysMessage(
+                Trinity::StringFormat("完成经典剧情「{}」，获得 {} 积分！", chain.Name, chain.RewardPoints));
+
+            TC_LOG_INFO("module.collectionpoints", "account {} completed story chain {} ({}) (+{} points)",
+                accountId, chain.Key, chain.Name, chain.RewardPoints);
+        }
+    }
+
+    static std::string QuestTitle(uint32 questId, Player* player)
+    {
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        if (!quest)
+            return "";
+        std::string title = quest->GetLogTitle();
+        if (!player || !player->GetSession())
+            return title;
+        LocaleConstant locale = player->GetSession()->GetSessionDbLocaleIndex();
+        if (locale != LOCALE_enUS)
+        {
+            if (QuestTemplateLocale const* localeData = sObjectMgr->GetQuestLocale(questId))
+                ObjectMgr::GetLocaleString(localeData->LogTitle, locale, title);
+        }
+        for (char& c : title)
+            if (c == '|' || c == '\r' || c == '\n')
+                c = ' ';
+        return title;
+    }
+
     void HandleAddonQuery(Player* player, std::string const& seq)
     {
         if (!player || !player->GetSession())
@@ -322,6 +536,7 @@ public:
         }
 
         GrantPendingTaxiRewards(player);
+        GrantPendingStoryRewards(player);
 
         uint32 balance = GetBalance(accountId);
         uint32 earnedTotal = 0;
@@ -376,6 +591,23 @@ public:
             bool const earned = player->m_taxi.IsTaximaskNodeKnown(node->ID);
             SendAddonLine(player, "P|" + seq + "|" + std::to_string(node->ID) + "|" + std::to_string(node->ContinentID)
                 + "|" + TaxiNodeName(node, player) + "|" + (earned ? "1" : "0"));
+        }
+        // Account-shared classic story chain achievements.
+        AccountQuestState storyState = GetAccountQuestState(accountId);
+        for (std::string const& key : _storyOrder)
+        {
+            StoryChain const& chain = _stories.at(key);
+            uint8 status = 0;
+            if (IsStoryCompleted(chain, storyState))
+                status = 2;
+            else if (IsStoryActive(chain, storyState))
+                status = 1;
+            bool const claimed = HasStoryClaim(accountId, chain.Key);
+            SendAddonLine(player, "S|" + seq + "|" + chain.Key + "|" + chain.Name + "|" + QuestTitle(chain.StartQuestID, player)
+                + "|" + chain.StartNpc + "|" + chain.StartMap
+                + "|" + std::to_string(chain.MinLevel)
+                + "|" + std::to_string(chain.MaxLevel) + "|" + std::to_string(chain.Faction) + "|" + std::to_string(chain.Steps)
+                + "|" + std::to_string(status) + "|" + std::to_string(chain.RewardPoints) + "|" + (claimed ? "1" : "0"));
         }
         SendAddonLine(player, "E|" + seq);
     }
@@ -515,6 +747,8 @@ private:
     std::vector<std::string> _instanceOrder;
     std::vector<CollectionBoss> _bosses;
     std::unordered_map<uint32, CollectionBoss> _bossByEntry;
+    std::map<std::string, StoryChain> _stories;
+    std::vector<std::string> _storyOrder;
 };
 
 class collection_points_world : public WorldScript
@@ -568,6 +802,12 @@ public:
     void OnLogin(Player* player, bool /*isReconnect*/) override
     {
         CollectionPointsMgr::Instance().GrantPendingTaxiRewards(player);
+        CollectionPointsMgr::Instance().GrantPendingStoryRewards(player);
+    }
+
+    void OnQuestStatusChange(Player* player, uint32 /*questId*/) override
+    {
+        CollectionPointsMgr::Instance().GrantPendingStoryRewards(player);
     }
 
     void OnAddonMessageSent(Player* player, uint32 /*type*/, std::string const& prefix, std::string const& text, Player* /*receiver*/) override
