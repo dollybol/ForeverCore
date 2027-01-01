@@ -254,7 +254,7 @@ bool IsEnabled()
 
 uint32 GetMaxEnhanceCount()
 {
-    int32 const configured = sConfigMgr->GetIntDefault("ItemEnhance.MaxEnhanceCount", 5);
+    int32 const configured = sConfigMgr->GetIntDefault("ItemEnhance.MaxEnhanceCount", 0);
     return uint32(std::clamp(configured, 0, 65535));
 }
 
@@ -710,7 +710,8 @@ public:
 
     void OnCreatureJustDied(Creature* creature, Unit* killer) override
     {
-        if (!creature || !killer || !IsEnabled())
+        // Only drop enhancement scrolls while the feature is enabled and items can actually be enhanced.
+        if (!creature || !killer || !IsEnabled() || GetMaxEnhanceCount() == 0)
             return;
 
         Player* killerPlayer = killer->GetCharmerOrOwnerPlayerOrPlayerItself();
@@ -775,21 +776,32 @@ public:
             return;
 
         if (!greenCount && !blueCount)
+        {
+            if (isBoss)
+                TC_LOG_INFO("module.itemenhance", "dungeon boss {} (entry {}) killed by player {} (guid {}): no scroll drop (raid {}, level {}, maxCount {})",
+                    creature->GetName(), creature->GetEntry(), killerPlayer->GetName(), killerPlayer->GetGUID().GetCounter(),
+                    (map->IsRaid() || (bossItr != _bossDropInfo.end() && bossItr->second.Kind == 1)) ? 1 : 0,
+                    bossItr != _bossDropInfo.end() ? bossItr->second.Level : creature->GetLevel(), GetMaxEnhanceCount());
             return;
+        }
 
         Loot* loot = creature->GetLootForPlayer(killerPlayer);
         if (!loot)
             loot = creature->GetAnyLoot();
         if (!loot)
+        {
+            TC_LOG_WARN("module.itemenhance", "creature {} (entry {}) killed by player {} (guid {}): no corpse loot available for {} green / {} blue scrolls",
+                creature->GetName(), creature->GetEntry(), killerPlayer->GetName(), killerPlayer->GetGUID().GetCounter(), greenCount, blueCount);
             return;
+        }
 
         if (greenCount && _scrollItemByTier[0])
             loot->AddExtraLootItem(_scrollItemByTier[0], greenCount);
         if (blueCount && _scrollItemByTier[1])
             loot->AddExtraLootItem(_scrollItemByTier[1], blueCount);
 
-        TC_LOG_INFO("module.itemenhance", "creature {} (entry {}) killed by player {} (guid {}): added {} green / {} blue enhancement scrolls to corpse loot",
-            creature->GetName(), creature->GetEntry(), killerPlayer->GetName(), killerPlayer->GetGUID().GetCounter(), greenCount, blueCount);
+        TC_LOG_INFO("module.itemenhance", "creature {} (entry {}) killed by player {} (guid {}): added {} green / {} blue enhancement scrolls to corpse loot (maxCount {})",
+            creature->GetName(), creature->GetEntry(), killerPlayer->GetName(), killerPlayer->GetGUID().GetCounter(), greenCount, blueCount, GetMaxEnhanceCount());
     }
 };
 

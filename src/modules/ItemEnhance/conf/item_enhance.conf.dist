@@ -20,7 +20,8 @@
 ItemEnhance.Enable = 0
 
 # Maximum number of successful enhancements per item, 0-65535 (0 = cannot be enhanced).
-ItemEnhance.MaxEnhanceCount = 5
+# If this key is absent, the module defaults to 0.
+ItemEnhance.MaxEnhanceCount = 10
 
 # Open-world drop chance (%) for 1 green scroll from normal/elite creatures.
 # Only rare spawns (Rare / RareElite, e.g. 断矛/石枪/拉索利安) and world bosses always drop 1 green scroll.
