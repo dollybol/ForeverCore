@@ -320,6 +320,7 @@ class TC_GAME_API Creature : public Unit, public GridObject<Creature>, public Ma
         void SetDontClearTapListOnEvade(bool dontClear);
         bool isTappedBy(Player const* player) const;                          // return true if the creature is tapped by the player or a member of his party.
         Loot* GetLootForPlayer(Player const* player) const override;
+        Loot* GetAnyLoot() const;
         bool IsFullyLooted() const;
         bool IsSkinnedBy(Player const* player) const;
 

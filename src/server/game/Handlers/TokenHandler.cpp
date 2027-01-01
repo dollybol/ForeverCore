@@ -84,6 +84,11 @@ std::string_view CheckCharacterLoggedOut(uint32 accountId, ObjectGuid character)
 std::string_view CheckCharacterTransfer(uint32 accountId, ObjectGuid character, uint32 destinationRealmAddress);
 bool BeginCharacterTransfer(uint32 accountId, ObjectGuid character, uint32 destinationRealmAddress);
 
+bool IsGoldMarketEnabled()
+{
+    return sConfigMgr->GetBoolDefault("Classic.Shop.GoldMarket", false);
+}
+
 constexpr uint32 GoldMarketGroupID = 0x40000000;
 constexpr uint32 GoldMarketProductBase = 0x40000000;    // product id = base + listing id
 constexpr uint32 GoldMarketMaxListings = 500;
@@ -126,7 +131,7 @@ ShopProduct const* FindShopProduct(uint32 productId, Optional<ShopProduct>& stor
     if (ShopProduct const* product = sObjectMgr->GetShopProduct(productId))
         return product;
 
-    if (productId > GoldMarketProductBase)
+    if (IsGoldMarketEnabled() && productId > GoldMarketProductBase)
     {
         listing = GetGoldListing(productId - GoldMarketProductBase);
         if (listing)
@@ -540,7 +545,8 @@ void WorldSession::SendShopProductList()
             entry.Display = display;
         }
 
-        // Gold Market: most gold first
+        // Gold Market: most gold first (delisted unless Classic.Shop.GoldMarket = 1)
+        if (IsGoldMarketEnabled())
         if (QueryResult result = CharacterDatabase.PQuery("SELECT ID, SellerAccount, Gold, Price FROM shop_gold_listing ORDER BY Gold DESC, Price ASC, ID ASC LIMIT {}", GoldMarketMaxListings))
         {
             WorldPackets::BattlePay::ProductGroup& group = response.Groups.emplace_back();

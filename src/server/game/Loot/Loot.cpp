@@ -1177,6 +1177,43 @@ void Loot::AddItem(LootStoreItem const& item)
     }
 }
 
+void Loot::AddExtraLootItem(uint32 itemId, uint32 count)
+{
+    if (!count || items.size() >= MAX_NR_LOOT_ITEMS)
+        return;
+
+    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
+    if (!proto)
+        return;
+
+    uint32 const maxStack = std::max<uint32>(proto->GetMaxStackSize(), 1);
+    for (uint32 left = count; left > 0; )
+    {
+        uint32 const stack = std::min(left, maxStack);
+        std::size_t const before = items.size();
+        LootStoreItem storeItem(itemId, LootStoreItem::Type::Item, 100.0f, false, LOOT_MODE_DEFAULT, 0, uint8(stack), uint8(stack));
+        AddItem(storeItem);
+        left -= stack;
+        if (items.size() == before)
+            break;
+
+        LootItem& added = items.back();
+        added.follow_loot_rules = true;
+        added.is_underthreshold = true;
+        added.is_blocked = false;
+        for (ObjectGuid const& looter : _allowedLooters)
+            added.allowedGUIDs.insert(looter);
+        if (!added.freeforall && !added.is_counted)
+        {
+            added.is_counted = true;
+            ++unlootedCount;
+        }
+
+        if (items.size() >= MAX_NR_LOOT_ITEMS)
+            break;
+    }
+}
+
 bool Loot::AutoStore(Player* player, uint8 bag, uint8 slot, bool broadcast, bool pushed, bool createdByPlayer)
 {
     bool allLooted = true;

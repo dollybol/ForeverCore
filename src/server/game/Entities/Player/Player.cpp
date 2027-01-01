@@ -8887,6 +8887,16 @@ void Player::_ApplyItemMods(Item* item, uint8 slot, bool apply, bool updateItemA
 
 static bool ClassicEquipSpellGivesItemModSkill(Item const* item, int32 statType);
 
+void Player::RefreshEquippedItemMods(Item* item)
+{
+    if (!item || !item->IsEquipped())
+        return;
+
+    uint8 const slot = item->GetSlot();
+    _ApplyItemMods(item, slot, false);
+    _ApplyItemMods(item, slot, true);
+}
+
 void Player::_ApplyItemBonuses(Item* item, uint8 slot, bool apply)
 {
     ItemTemplate const* proto = item->GetTemplate();

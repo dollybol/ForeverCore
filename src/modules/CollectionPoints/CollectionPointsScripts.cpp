@@ -27,6 +27,7 @@
 #include <ctime>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -69,7 +70,7 @@ struct CollectionSettings
     bool Announce = true;
     int32 ResetWeekDay = 2;
     int32 ResetHour = 8;
-    uint32 TaxiNodeRewardCopper = 10000;   // 1 gold per discovered faction flight point (per character)
+    uint32 TaxiNodeRewardPoints = 1;       // points per discovered faction flight point (per account, shared by all characters)
 };
 
 struct StoryChain
@@ -115,7 +116,7 @@ public:
         _settings.Announce = sConfigMgr->GetBoolDefault("CollectionPoints.Announce", true);
         _settings.ResetWeekDay = sConfigMgr->GetIntDefault("ResetSchedule.WeekDay", 2);
         _settings.ResetHour = sConfigMgr->GetIntDefault("ResetSchedule.Hour", 8);
-        _settings.TaxiNodeRewardCopper = uint32(std::max(0, sConfigMgr->GetIntDefault("CollectionPoints.TaxiNodeRewardCopper", 10000)));
+        _settings.TaxiNodeRewardPoints = uint32(std::max(0, sConfigMgr->GetIntDefault("CollectionPoints.TaxiNodeRewardPoints", 1)));
     }
 
     void EnsureTables()
@@ -139,12 +140,12 @@ public:
             "PRIMARY KEY (`AccountID`,`InstanceKey`,`PeriodKey`)"
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
         CharacterDatabase.DirectPExecute(
-            "CREATE TABLE IF NOT EXISTS `collection_points_taxi` ("
-            "`Guid` INT UNSIGNED NOT NULL,"
+            "CREATE TABLE IF NOT EXISTS `collection_points_taxi_account` ("
+            "`AccountID` INT UNSIGNED NOT NULL,"
             "`TaxiNodeID` INT UNSIGNED NOT NULL,"
-            "`RewardCopper` INT UNSIGNED NOT NULL DEFAULT 10000,"
+            "`Points` INT UNSIGNED NOT NULL DEFAULT 0,"
             "`ClaimedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
-            "PRIMARY KEY (`Guid`,`TaxiNodeID`)"
+            "PRIMARY KEY (`AccountID`,`TaxiNodeID`)"
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
         WorldDatabase.DirectPExecute(
             "CREATE TABLE IF NOT EXISTS `collection_points_story` ("
@@ -374,38 +375,136 @@ public:
         return "Flight Point";
     }
 
+    static std::set<uint32> TaxiNodesFromMask(std::string const& mask)
+    {
+        std::set<uint32> nodes;
+        if (mask.empty())
+            return nodes;
+
+        std::istringstream stream(mask);
+        std::string token;
+        uint32 index = 0;
+        while (stream >> token && index < 32)
+        {
+            uint32 value = 0;
+            try { value = uint32(std::stoul(token)); }
+            catch (...) { value = 0; }
+            for (uint32 bit = 0; bit < 8; ++bit)
+                if (value & (1u << bit))
+                    nodes.insert(index * 8 + bit + 1);
+            ++index;
+        }
+        return nodes;
+    }
+
+    bool HasAccountTaxiUnlock(uint32 accountId, uint32 nodeId) const
+    {
+        return CharacterDatabase.PQuery(
+            "SELECT 1 FROM `collection_points_taxi_account` WHERE `AccountID` = {} AND `TaxiNodeID` = {}", accountId, nodeId) != nullptr;
+    }
+
+    // Account-shared flight point unlock: inserts the account row and awards points once per account per node.
+    // Returns true if the node was newly unlocked for the account.
+    bool UnlockAccountTaxiNode(uint32 accountId, uint32 nodeId, uint32& awardedPoints)
+    {
+        if (HasAccountTaxiUnlock(accountId, nodeId))
+            return false;
+
+        uint32 const points = _settings.TaxiNodeRewardPoints;
+        CharacterDatabase.DirectPExecute(
+            "INSERT IGNORE INTO `collection_points_taxi_account` (`AccountID`,`TaxiNodeID`,`Points`) VALUES ({},{},{})",
+            accountId, nodeId, points);
+        if (points)
+        {
+            AddBalance(accountId, points);
+            awardedPoints += points;
+        }
+        return true;
+    }
+
     void GrantTaxiReward(Player* player, uint32 nodeId)
     {
-        if (!_settings.Enabled || !_settings.TaxiNodeRewardCopper || !player || !player->GetSession())
+        if (!_settings.Enabled || !player || !player->GetSession() || player->GetSession()->IsBot())
             return;
         if (!IsFactionTaxiNode(nodeId, player->GetTeam()) || !player->m_taxi.IsTaximaskNodeKnown(nodeId))
             return;
 
-        uint32 guid = player->GetGUID().GetCounter();
-        if (QueryResult result = CharacterDatabase.PQuery(
-            "SELECT 1 FROM `collection_points_taxi` WHERE `Guid` = {} AND `TaxiNodeID` = {}", guid, nodeId))
+        uint32 accountId = player->GetSession()->GetAccountId();
+        if (!accountId)
             return;
 
-        CharacterDatabase.DirectPExecute(
-            "INSERT IGNORE INTO `collection_points_taxi` (`Guid`,`TaxiNodeID`,`RewardCopper`) VALUES ({},{},{})",
-            guid, nodeId, _settings.TaxiNodeRewardCopper);
-        player->ModifyMoney(int32(_settings.TaxiNodeRewardCopper));
+        uint32 awardedPoints = 0;
+        if (!UnlockAccountTaxiNode(accountId, nodeId, awardedPoints))
+            return;
 
         std::string name = TaxiNodeName(sTaxiNodesStore.LookupEntry(nodeId), player);
-        ChatHandler(player->GetSession()).SendSysMessage(
-            Trinity::StringFormat("已解锁飞行点「{}」，成就奖励 {} 金币！", name, _settings.TaxiNodeRewardCopper / 10000));
-        TC_LOG_INFO("module.collectionpoints", "guid {} discovered taxi node {} ({}) and received {} copper",
-            guid, nodeId, name, _settings.TaxiNodeRewardCopper);
+        if (_settings.TaxiNodeRewardPoints)
+            ChatHandler(player->GetSession()).SendSysMessage(
+                Trinity::StringFormat("已解锁飞行点「{}」，账号获得 {} 积分！", name, _settings.TaxiNodeRewardPoints));
+        else
+            ChatHandler(player->GetSession()).SendSysMessage(
+                Trinity::StringFormat("已解锁飞行点「{}」（账号共享）！", name));
+        TC_LOG_INFO("module.collectionpoints", "account {} discovered taxi node {} ({}) and received {} points",
+            accountId, nodeId, name, _settings.TaxiNodeRewardPoints);
     }
 
-    void GrantPendingTaxiRewards(Player* player)
+    // Synchronises the account's flight points onto this character and awards points for any newly unlocked node.
+    // The unlocked set is the union of the account table and every character's taximask on the account, so a node
+    // unlocked by one character is immediately usable (fast travel / flight masters) by all existing and future characters.
+    void SyncAccountTaxi(Player* player)
     {
-        if (!_settings.Enabled || !player)
+        if (!_settings.Enabled || !player || !player->GetSession() || player->GetSession()->IsBot())
             return;
-        for (TaxiNodesEntry const* node : sTaxiNodesStore)
+
+        uint32 accountId = player->GetSession()->GetAccountId();
+        if (!accountId)
+            return;
+
+        std::set<uint32> unlocked;
+        if (QueryResult result = CharacterDatabase.PQuery(
+            "SELECT `TaxiNodeID` FROM `collection_points_taxi_account` WHERE `AccountID` = {}", accountId))
         {
-            if (node && player->m_taxi.IsTaximaskNodeKnown(node->ID))
-                GrantTaxiReward(player, node->ID);
+            do
+                unlocked.insert((*result)[0].GetUInt32());
+            while (result->NextRow());
+        }
+        if (QueryResult result = CharacterDatabase.PQuery(
+            "SELECT `taximask` FROM `characters` WHERE `account` = {}", accountId))
+        {
+            do
+            {
+                std::set<uint32> const nodes = TaxiNodesFromMask((*result)[0].GetString());
+                unlocked.insert(nodes.begin(), nodes.end());
+            } while (result->NextRow());
+        }
+        for (TaxiNodesEntry const* node : sTaxiNodesStore)
+            if (node && node->IsPartOfTaxiNetwork() && player->m_taxi.IsTaximaskNodeKnown(node->ID))
+                unlocked.insert(node->ID);
+
+        uint32 newNodes = 0;
+        uint32 newPoints = 0;
+        for (uint32 nodeId : unlocked)
+        {
+            TaxiNodesEntry const* node = sTaxiNodesStore.LookupEntry(nodeId);
+            if (!node || !IsFactionTaxiNode(nodeId, player->GetTeam()))
+                continue;
+
+            if (UnlockAccountTaxiNode(accountId, nodeId, newPoints))
+                ++newNodes;
+            player->m_taxi.SetTaximaskNode(nodeId);
+        }
+
+        if (newNodes && newPoints)
+        {
+            ChatHandler(player->GetSession()).SendSysMessage(
+                Trinity::StringFormat("账号共享飞行点：同步 {} 个飞行点，获得 {} 积分！", newNodes, newPoints));
+            TC_LOG_INFO("module.collectionpoints", "account {} synced {} taxi nodes ({} new, +{} points) on character {}",
+                accountId, unlocked.size(), newNodes, newPoints, player->GetName());
+        }
+        else if (newNodes)
+        {
+            TC_LOG_INFO("module.collectionpoints", "account {} synced {} taxi nodes ({} new) on character {}",
+                accountId, unlocked.size(), newNodes, player->GetName());
         }
     }
 
@@ -535,7 +634,7 @@ public:
             return;
         }
 
-        GrantPendingTaxiRewards(player);
+        SyncAccountTaxi(player);
         GrantPendingStoryRewards(player);
 
         uint32 balance = GetBalance(accountId);
@@ -590,7 +689,7 @@ public:
                 continue;
             bool const earned = player->m_taxi.IsTaximaskNodeKnown(node->ID);
             SendAddonLine(player, "P|" + seq + "|" + std::to_string(node->ID) + "|" + std::to_string(node->ContinentID)
-                + "|" + TaxiNodeName(node, player) + "|" + (earned ? "1" : "0"));
+                + "|" + TaxiNodeName(node, player) + "|" + (earned ? "1" : "0") + "|" + std::to_string(_settings.TaxiNodeRewardPoints));
         }
         // Account-shared classic story chain achievements.
         AccountQuestState storyState = GetAccountQuestState(accountId);
@@ -801,7 +900,7 @@ public:
 
     void OnLogin(Player* player, bool /*isReconnect*/) override
     {
-        CollectionPointsMgr::Instance().GrantPendingTaxiRewards(player);
+        CollectionPointsMgr::Instance().SyncAccountTaxi(player);
         CollectionPointsMgr::Instance().GrantPendingStoryRewards(player);
     }
 

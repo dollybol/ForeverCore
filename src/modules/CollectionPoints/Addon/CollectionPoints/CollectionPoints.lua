@@ -21,7 +21,7 @@ local L = isCN and {
     storySteps = "任务数：%d",
     storyReward = "+%d 积分",
     taxiProgress = "解锁进度：%d/%d",
-    taxiReward = "+%s 金币",
+    taxiReward = "+%s 积分",
     taxiLocked = "未解锁",
     progress = "击杀进度：%d/%d",
     balance = "积分余额：%s",
@@ -56,7 +56,7 @@ local L = isCN and {
     storySteps = "Quests: %d",
     storyReward = "+%d pts",
     taxiProgress = "Unlocked: %d/%d",
-    taxiReward = "+%s gold",
+    taxiReward = "+%s pt",
     taxiLocked = "Locked",
     progress = "Killed: %d/%d",
     balance = "Shop points: %s",
@@ -150,15 +150,15 @@ local DEFAULT_RAID_ICON = "INV_Misc_Head_Dragon_01"
 -- with 5 shop-style cards (store-card) per row and a gold three-slice button.
 local PANEL_W, PANEL_H = 996, 620
 local TAB_W, TAB_H, TAB_GAP = 172, 34, 6
-local CONTENT_W = 762
+local CONTENT_W = 750
 local CARD_W, CARD_H = 146, 209
 -- Flight point and classic story cards use the same store-card art at its native
 -- ratio as the boss cards (146x209); no portrait area, text laid out in the middle.
 local TAXI_CARD_H = 126
 local STORY_CARD_W, STORY_CARD_H = 182, 178
-local STORY_CARD_GAP = 8
+local STORY_CARD_GAP = 7
 local STORY_CARDS_PER_ROW = 4
-local CARD_GAP = 8
+local CARD_GAP = 5
 local CARDS_PER_ROW = 5
 local HEADER_H = 28
 
@@ -337,7 +337,7 @@ local function OnLine(text)
     elseif tag == "P" then
         local id = tonumber(a)
         if id and pending.taxiNodes then
-            pending.taxiNodes[id] = { id = id, continent = tonumber(b) or 0, name = Sanitize(c), earned = (d == "1") }
+            pending.taxiNodes[id] = { id = id, continent = tonumber(b) or 0, name = Sanitize(c), earned = (d == "1"), reward = tonumber(e) or 1 }
         end
     elseif tag == "S" then
         if a and pending.stories then
@@ -456,12 +456,6 @@ local function EnsureCard(f)
         border:SetSize(104, 104)
         border:SetPoint("CENTER", icon, "CENTER", 0, 0)
         c.border = border
-
-        local check = StoreTex(c, "OVERLAY", "checkmark", 1)
-        check:SetSize(24, 24)
-        check:SetPoint("TOPRIGHT", c, "TOPRIGHT", -8, -8)
-        check:Hide()
-        c.check = check
 
         local selected = StoreTex(c, "ARTWORK", "cardSelected", 1)
         selected:SetAllPoints(c)
@@ -647,6 +641,12 @@ local function EnsureCardModel(card)
     model:SetSize(100, 100)
     model:SetPoint("CENTER", card.icon, "CENTER", 0, 0)
     if model.SetCamera then pcall(model.SetCamera, model, 0) end
+    -- Keep the flat icon visible until the model has actually loaded (a custom boss display may
+    -- arrive as a hotfix push a moment after SetCreature); hide it only once the model fires.
+    model:SetScript("OnModelLoaded", function()
+        card.modelReady = true
+        if card.modelShown then card.icon:Hide() end
+    end)
     card.model = model
     return model
 end
@@ -850,11 +850,18 @@ local function EnsurePanel()
         local headerLine = StoreTex(page, "ARTWORK", "receiptLine")
         headerLine:SetHeight(3)
         headerLine:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -28)
-        headerLine:SetPoint("TOPRIGHT", page, "TOPRIGHT", -18, -28)
+        headerLine:SetPoint("TOPRIGHT", page, "TOPRIGHT", -36, -28)
 
         local scroll = CreateFrame("ScrollFrame", "CollectionPointsScroll_" .. key, page, "UIPanelScrollFrameTemplate")
         scroll:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -34)
-        scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", -18, 0)
+        scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", -22, 0)
+        local scrollBar = scroll.ScrollBar or (scroll:GetName() and _G[scroll:GetName() .. "ScrollBar"])
+        if scrollBar then
+            -- keep the scrollbar inside the page, clear of the inset border
+            scrollBar:ClearAllPoints()
+            scrollBar:SetPoint("TOPLEFT", scroll, "TOPRIGHT", 0, -16)
+            scrollBar:SetPoint("BOTTOMLEFT", scroll, "BOTTOMRIGHT", 0, 16)
+        end
         local content = CreateFrame("Frame", nil, scroll)
         content:SetSize(CONTENT_W, 20)
         scroll:SetScrollChild(content)
@@ -979,7 +986,6 @@ local function EnsurePanel()
                     card.icon:SetDesaturated(not boss.earned)
                     card.icon:Show()
                     card.border:Show()
-                    card.check:SetShown(boss.earned)
                     card.selected:SetShown(boss.earned)
                     card.dark:SetShown(not boss.earned)
                     if card.model then
@@ -1023,14 +1029,33 @@ local function EnsurePanel()
                     if model then
                         if card.modelEntry ~= card.bossEntry then
                             card.modelEntry = card.bossEntry
-                            pcall(model.SetCreature, model, card.bossEntry)
+                            card.modelReady = false
+                            local entry = card.bossEntry
+                            pcall(model.SetCreature, model, entry)
                             if model.SetCamera then pcall(model.SetCamera, model, 0) end
+                            -- Custom Forever bosses' display rows can be pushed as hotfixes the client
+                            -- applies a moment later; re-issue the lookup so the model box fills in.
+                            if C_Timer and C_Timer.After then
+                                for _, delay in ipairs({ 0.3, 1.0, 2.0 }) do
+                                    C_Timer.After(delay, function()
+                                        if card.modelEntry ~= entry or not card.modelShown or card.modelReady then return end
+                                        if not card.model then return end
+                                        pcall(card.model.SetCreature, card.model, entry)
+                                        if card.model.SetCamera then pcall(card.model.SetCamera, card.model, 0) end
+                                        pcall(card.model.SetAlpha, card.model, card.earned and 1 or 0.45)
+                                    end)
+                                end
+                            end
                         end
                         pcall(model.SetAlpha, model, card.earned and 1 or 0.45)
                         if not card.modelShown then
                             model:Show()
-                            card.icon:Hide()
                             card.modelShown = true
+                        end
+                        if card.modelReady then
+                            card.icon:Hide()
+                        else
+                            card.icon:Show()
                         end
                     end
                 elseif card.modelShown and card.model then
@@ -1087,11 +1112,18 @@ local function EnsurePanel()
         local headerLine = StoreTex(page, "ARTWORK", "receiptLine")
         headerLine:SetHeight(3)
         headerLine:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -28)
-        headerLine:SetPoint("TOPRIGHT", page, "TOPRIGHT", -18, -28)
+        headerLine:SetPoint("TOPRIGHT", page, "TOPRIGHT", -36, -28)
 
         local scroll = CreateFrame("ScrollFrame", "CollectionPointsScroll_" .. key, page, "UIPanelScrollFrameTemplate")
         scroll:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -34)
-        scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", -18, 0)
+        scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", -22, 0)
+        local scrollBar = scroll.ScrollBar or (scroll:GetName() and _G[scroll:GetName() .. "ScrollBar"])
+        if scrollBar then
+            -- keep the scrollbar inside the page, clear of the inset border
+            scrollBar:ClearAllPoints()
+            scrollBar:SetPoint("TOPLEFT", scroll, "TOPRIGHT", 0, -16)
+            scrollBar:SetPoint("BOTTOMLEFT", scroll, "BOTTOMRIGHT", 0, 16)
+        end
         local content = CreateFrame("Frame", nil, scroll)
         content:SetSize(CONTENT_W, 20)
         scroll:SetScrollChild(content)
@@ -1198,7 +1230,7 @@ local function EnsurePanel()
                     local card = EnsureTaxiCard(self)
                     card:SetPoint("TOPLEFT", content, "TOPLEFT", col * (CARD_W + CARD_GAP), -(cur + row * (TAXI_CARD_H + CARD_GAP)))
                     card.name:SetText(node.prefix)
-                    card.points:SetText(string.format(L.taxiReward, "1"))
+                    card.points:SetText(string.format(L.taxiReward, tostring(node.reward or 1)))
                     card.points:SetTextColor(1, 0.82, 0.2)
                     card.status:SetText(node.earned and L.earnedMark or L.taxiLocked)
                     if node.earned then
@@ -1243,11 +1275,18 @@ local function EnsurePanel()
         local headerLine = StoreTex(page, "ARTWORK", "receiptLine")
         headerLine:SetHeight(3)
         headerLine:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -28)
-        headerLine:SetPoint("TOPRIGHT", page, "TOPRIGHT", -18, -28)
+        headerLine:SetPoint("TOPRIGHT", page, "TOPRIGHT", -36, -28)
 
         local scroll = CreateFrame("ScrollFrame", "CollectionPointsScroll_" .. key, page, "UIPanelScrollFrameTemplate")
         scroll:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -34)
-        scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", -18, 0)
+        scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", -22, 0)
+        local scrollBar = scroll.ScrollBar or (scroll:GetName() and _G[scroll:GetName() .. "ScrollBar"])
+        if scrollBar then
+            -- keep the scrollbar inside the page, clear of the inset border
+            scrollBar:ClearAllPoints()
+            scrollBar:SetPoint("TOPLEFT", scroll, "TOPRIGHT", 0, -16)
+            scrollBar:SetPoint("BOTTOMLEFT", scroll, "BOTTOMRIGHT", 0, 16)
+        end
         local content = CreateFrame("Frame", nil, scroll)
         content:SetSize(CONTENT_W, 20)
         scroll:SetScrollChild(content)

@@ -348,6 +348,9 @@ struct TC_GAME_API Loot
 
     // Inserts the item into the loot (called by LootTemplate processors)
     void AddItem(LootStoreItem const& item);
+    // Adds a guaranteed extra drop after the loot was filled (script drops): counted for every allowed looter,
+    // directly lootable (under threshold) so it never needs a roll.
+    void AddExtraLootItem(uint32 itemId, uint32 count);
 
     bool AutoStore(Player* player, uint8 bag, uint8 slot, bool broadcast = false, bool pushed = false, bool createdByPlayer = false);
     void AutoStoreTrackingQuests(Player* player, NotNormalLootItemList& ffaItems);

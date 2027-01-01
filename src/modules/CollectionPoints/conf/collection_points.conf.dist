@@ -36,6 +36,8 @@ CollectionPoints.Announce = 1
 # Log every credit (Logger.module.collectionpoints, level 3 = info).
 Logger.module.collectionpoints = 3,Console Server
 
-# Reward in copper for each newly discovered faction flight point (10000 = 1 gold).
-# Recorded per character in characters.collection_points_taxi so every character can earn it once per node.
-CollectionPoints.TaxiNodeRewardCopper = 10000
+# Shop points for each newly discovered faction flight point (account shared: awarded once per
+# account per node, recorded in characters.collection_points_taxi_account).
+# Flight points are also account shared: once any character on the account unlocks a node,
+# every character on the account (existing or newly created) can use it and fast travel to it.
+CollectionPoints.TaxiNodeRewardPoints = 1

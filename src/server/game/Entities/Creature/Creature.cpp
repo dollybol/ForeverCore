@@ -1528,6 +1528,18 @@ Loot* Creature::GetLootForPlayer(Player const* player) const
     return nullptr;
 }
 
+// any loot object of this creature (shared corpse or the first personal loot), for script drops on death
+Loot* Creature::GetAnyLoot() const
+{
+    if (m_loot)
+        return m_loot.get();
+
+    if (!m_personalLoot.empty())
+        return m_personalLoot.begin()->second.get();
+
+    return nullptr;
+}
+
 bool Creature::IsFullyLooted() const
 {
     if (m_loot && !m_loot->isLooted())

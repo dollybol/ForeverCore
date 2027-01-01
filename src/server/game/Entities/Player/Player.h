@@ -1758,6 +1758,8 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         uint32 GetEnchantmentTimeLeft(Item const* item, EnchantmentSlot slot) const;
         void ApplyEnchantment(Item* item, EnchantmentSlot slot, bool apply, bool apply_dur = true, bool ignore_condition = false);
         void ApplyEnchantment(Item* item, bool apply);
+        // Re-applies an equipped item's bonuses after its ItemBonusKey changed at runtime (ItemEnhance scroll).
+        void RefreshEquippedItemMods(Item* item);
         void UpdateSkillEnchantments(uint16 skill_id, uint16 curr_value, uint16 new_value);
         void SendEnchantmentDurations();
         void AddItemDurations(Item* item);
