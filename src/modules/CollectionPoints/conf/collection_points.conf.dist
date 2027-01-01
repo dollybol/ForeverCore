@@ -41,3 +41,6 @@ Logger.module.collectionpoints = 3,Console Server
 # Flight points are also account shared: once any character on the account unlocks a node,
 # every character on the account (existing or newly created) can use it and fast travel to it.
 CollectionPoints.TaxiNodeRewardPoints = 1
+
+# Points for each submitted profession master item (account shared, once per item).
+CollectionPoints.ProfessionItemPoints = 1

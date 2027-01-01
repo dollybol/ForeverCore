@@ -15,6 +15,8 @@
 #include "DB2Stores.h"
 #include "DatabaseEnv.h"
 #include "InstanceResetSchedule.h"
+#include "Item.h"
+#include "ItemTemplate.h"
 #include "Log.h"
 #include "Map.h"
 #include "ObjectMgr.h"
@@ -30,6 +32,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace Trinity::ChatCommands;
@@ -71,6 +74,24 @@ struct CollectionSettings
     int32 ResetWeekDay = 2;
     int32 ResetHour = 8;
     uint32 TaxiNodeRewardPoints = 1;       // points per discovered faction flight point (per account, shared by all characters)
+    uint32 ProfessionItemPoints = 1;       // points per submitted profession item (per account, once per item)
+};
+
+struct ProfessionDef
+{
+    std::string Key;
+    std::string Name;
+    int32 Ordering = 0;
+    uint32 ClearBonus = 0;    // extra account points once every item of the profession is collected
+};
+
+struct ProfessionItem
+{
+    std::string ProfessionKey;
+    uint8 Kind = 0;           // 0 = gather, 1 = craft
+    uint32 ItemId = 0;
+    uint32 ItemLevel = 0;
+    int32 Ordering = 0;
 };
 
 struct StoryChain
@@ -117,6 +138,7 @@ public:
         _settings.ResetWeekDay = sConfigMgr->GetIntDefault("ResetSchedule.WeekDay", 2);
         _settings.ResetHour = sConfigMgr->GetIntDefault("ResetSchedule.Hour", 8);
         _settings.TaxiNodeRewardPoints = uint32(std::max(0, sConfigMgr->GetIntDefault("CollectionPoints.TaxiNodeRewardPoints", 1)));
+        _settings.ProfessionItemPoints = uint32(std::max(0, sConfigMgr->GetIntDefault("CollectionPoints.ProfessionItemPoints", 1)));
     }
 
     void EnsureTables()
@@ -178,6 +200,42 @@ public:
             "`ClaimedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
             "PRIMARY KEY (`AccountID`,`ChainKey`)"
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        WorldDatabase.DirectPExecute(
+            "CREATE TABLE IF NOT EXISTS `collection_points_profession` ("
+            "`ProfessionKey` VARCHAR(32) NOT NULL,"
+            "`Name` VARCHAR(64) NOT NULL,"
+            "`Ordering` INT NOT NULL DEFAULT 0,"
+            "`Enabled` TINYINT UNSIGNED NOT NULL DEFAULT 1,"
+            "`ClearBonus` INT UNSIGNED NOT NULL DEFAULT 0,"
+            "PRIMARY KEY (`ProfessionKey`)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        WorldDatabase.DirectPExecute(
+            "CREATE TABLE IF NOT EXISTS `collection_points_profession_item` ("
+            "`ProfessionKey` VARCHAR(32) NOT NULL,"
+            "`Kind` TINYINT UNSIGNED NOT NULL DEFAULT 0,"
+            "`ItemID` INT UNSIGNED NOT NULL,"
+            "`ItemLevel` SMALLINT UNSIGNED NOT NULL DEFAULT 0,"
+            "`Ordering` INT NOT NULL DEFAULT 0,"
+            "`Enabled` TINYINT UNSIGNED NOT NULL DEFAULT 1,"
+            "PRIMARY KEY (`ProfessionKey`,`Kind`,`ItemID`),"
+            "KEY `idx_item` (`ItemID`)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        CharacterDatabase.DirectPExecute(
+            "CREATE TABLE IF NOT EXISTS `collection_points_profession` ("
+            "`AccountID` INT UNSIGNED NOT NULL,"
+            "`ItemID` INT UNSIGNED NOT NULL,"
+            "`Points` INT UNSIGNED NOT NULL DEFAULT 1,"
+            "`ClaimedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+            "PRIMARY KEY (`AccountID`,`ItemID`)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        CharacterDatabase.DirectPExecute(
+            "CREATE TABLE IF NOT EXISTS `collection_points_profession_clear` ("
+            "`AccountID` INT UNSIGNED NOT NULL,"
+            "`ProfessionKey` VARCHAR(32) NOT NULL,"
+            "`Points` INT UNSIGNED NOT NULL DEFAULT 0,"
+            "`ClaimedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+            "PRIMARY KEY (`AccountID`,`ProfessionKey`)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
     }
 
     void LoadTables()
@@ -188,6 +246,10 @@ public:
         _bossByEntry.clear();
         _stories.clear();
         _storyOrder.clear();
+        _professions.clear();
+        _professionOrder.clear();
+        _professionItems.clear();
+        _professionItemIds.clear();
 
         if (QueryResult result = WorldDatabase.Query(
             "SELECT InstanceKey, Name, Kind, ResetInterval, ClearBonus, Ordering FROM collection_points_instance WHERE Enabled = 1 ORDER BY Ordering, InstanceKey"))
@@ -277,8 +339,48 @@ public:
             } while (result->NextRow());
         }
 
-        TC_LOG_INFO("module.collectionpoints", "Loaded {} collection point instances, {} bosses and {} story chains (enabled={})",
-            _instances.size(), _bosses.size(), _stories.size(), _settings.Enabled);
+        if (QueryResult result = WorldDatabase.Query(
+            "SELECT ProfessionKey, Name, Ordering, ClearBonus FROM collection_points_profession WHERE Enabled = 1 ORDER BY Ordering, ProfessionKey"))
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+                ProfessionDef def;
+                def.Key = fields[0].GetString();
+                def.Name = Sanitize(fields[1].GetString());
+                def.Ordering = fields[2].GetInt32();
+                def.ClearBonus = fields[3].GetUInt32();
+                if (def.Key.empty() || _professions.count(def.Key))
+                    continue;
+                _professions.emplace(def.Key, def);
+                _professionOrder.push_back(def.Key);
+            } while (result->NextRow());
+        }
+
+        if (QueryResult result = WorldDatabase.Query(
+            "SELECT i.ProfessionKey, i.Kind, i.ItemID, i.ItemLevel, i.Ordering "
+            "FROM collection_points_profession_item i "
+            "JOIN collection_points_profession p ON p.ProfessionKey = i.ProfessionKey AND p.Enabled = 1 "
+            "WHERE i.Enabled = 1 ORDER BY i.ProfessionKey, i.Kind, i.ItemLevel, i.Ordering, i.ItemID"))
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+                ProfessionItem item;
+                item.ProfessionKey = fields[0].GetString();
+                item.Kind = fields[1].GetUInt8() ? 1 : 0;
+                item.ItemId = fields[2].GetUInt32();
+                item.ItemLevel = fields[3].GetUInt32();
+                item.Ordering = fields[4].GetInt32();
+                if (!item.ItemId || !_professions.count(item.ProfessionKey))
+                    continue;
+                _professionItems[item.ProfessionKey].push_back(item);
+                _professionItemIds.insert(item.ItemId);
+            } while (result->NextRow());
+        }
+
+        TC_LOG_INFO("module.collectionpoints", "Loaded {} collection point instances, {} bosses, {} story chains and {} profession items (enabled={})",
+            _instances.size(), _bosses.size(), _stories.size(), _professionItemIds.size(), _settings.Enabled);
     }
 
     CollectionSettings const& Settings() const { return _settings; }
@@ -307,6 +409,75 @@ public:
         LoginDatabase.DirectPExecute(
             "INSERT INTO account_shop_points (AccountID, Points) VALUES ({0}, {1}) "
             "ON DUPLICATE KEY UPDATE Points = Points + {1}", accountId, points);
+    }
+
+    bool HasProfessionClear(uint32 accountId, std::string const& key) const
+    {
+        return CharacterDatabase.PQuery(
+            "SELECT 1 FROM `collection_points_profession_clear` WHERE `AccountID` = {} AND `ProfessionKey` = '{}'",
+            accountId, key) != nullptr;
+    }
+
+    bool IsProfessionComplete(uint32 accountId, std::string const& key) const
+    {
+        auto const itemItr = _professionItems.find(key);
+        if (itemItr == _professionItems.end() || itemItr->second.empty())
+            return false;
+
+        std::set<uint32> needed;
+        for (ProfessionItem const& item : itemItr->second)
+            needed.insert(item.ItemId);
+
+        std::set<uint32> collected;
+        if (QueryResult result = CharacterDatabase.PQuery(
+            "SELECT `ItemID` FROM `collection_points_profession` WHERE `AccountID` = {}", accountId))
+        {
+            do
+                collected.insert((*result)[0].GetUInt32());
+            while (result->NextRow());
+        }
+
+        for (uint32 itemId : needed)
+            if (!collected.count(itemId))
+                return false;
+        return true;
+    }
+
+    // Awards the full-collection bonus once per account and profession.
+    void GrantPendingProfessionClears(Player* player, uint32 accountId, std::vector<std::string>* newlyCleared = nullptr)
+    {
+        if (!_settings.Enabled || !accountId)
+            return;
+
+        for (std::string const& key : _professionOrder)
+        {
+            ProfessionDef const& def = _professions.at(key);
+            if (!def.ClearBonus || HasProfessionClear(accountId, def.Key))
+                continue;
+            if (!IsProfessionComplete(accountId, def.Key))
+                continue;
+
+            CharacterDatabase.DirectPExecute(
+                "INSERT IGNORE INTO `collection_points_profession_clear` (`AccountID`,`ProfessionKey`,`Points`) VALUES ({}, '{}', {})",
+                accountId, def.Key, def.ClearBonus);
+            AddBalance(accountId, def.ClearBonus);
+            if (newlyCleared)
+                newlyCleared->push_back(def.Key);
+            if (player && player->GetSession())
+                ChatHandler(player->GetSession()).SendSysMessage(
+                    Trinity::StringFormat("专业「{}」全部收集完成，额外获得 {} 积分！", def.Name, def.ClearBonus));
+            TC_LOG_INFO("module.collectionpoints", "account {} cleared profession {} (+{} bonus points)",
+                accountId, def.Key, def.ClearBonus);
+        }
+    }
+
+    uint32 GetEarnedTotal(uint32 accountId) const
+    {
+        if (QueryResult result = CharacterDatabase.PQuery(
+            "SELECT COALESCE((SELECT SUM(Points) FROM collection_points_boss WHERE AccountID = {0}), 0) + "
+            "COALESCE((SELECT SUM(Points) FROM collection_points_clear WHERE AccountID = {0}), 0)", accountId))
+            return (*result)[0].GetUInt32();
+        return 0;
     }
 
     void OnCreatureKill(Player* killer, Creature* killed)
@@ -636,6 +807,7 @@ public:
 
         SyncAccountTaxi(player);
         GrantPendingStoryRewards(player);
+        GrantPendingProfessionClears(player, accountId);
 
         uint32 balance = GetBalance(accountId);
         uint32 earnedTotal = 0;
@@ -708,7 +880,147 @@ public:
                 + "|" + std::to_string(chain.MaxLevel) + "|" + std::to_string(chain.Faction) + "|" + std::to_string(chain.Steps)
                 + "|" + std::to_string(status) + "|" + std::to_string(chain.RewardPoints) + "|" + (claimed ? "1" : "0"));
         }
+        // Profession master achievements: profession definitions and items (earned is account shared).
+        std::set<uint32> professionCollected;
+        if (QueryResult result = CharacterDatabase.PQuery(
+            "SELECT ItemID FROM collection_points_profession WHERE AccountID = {}", accountId))
+        {
+            do
+                professionCollected.insert((*result)[0].GetUInt32());
+            while (result->NextRow());
+        }
+        // Item counts in bags / bank (equipment is not consumed by a submission).
+        std::unordered_map<uint32, uint32> professionBagCounts;
+        if (!_professionItemIds.empty())
+        {
+            player->ForEachItem(ItemSearchLocation::Inventory,
+                [&](Item* invItem)
+                {
+                    if (invItem && _professionItemIds.count(invItem->GetEntry()))
+                        professionBagCounts[invItem->GetEntry()] += invItem->GetCount();
+                    return ItemSearchCallbackResult::Continue;
+                });
+        }
+        for (std::string const& key : _professionOrder)
+        {
+            ProfessionDef const& def = _professions.at(key);
+            bool const clearEarned = HasProfessionClear(accountId, def.Key);
+            SendAddonLine(player, "J|" + seq + "|" + def.Key + "|" + def.Name + "|" + std::to_string(def.Ordering)
+                + "|" + std::to_string(_settings.ProfessionItemPoints) + "|" + std::to_string(def.ClearBonus)
+                + "|" + (clearEarned ? "1" : "0"));
+            auto const itemItr = _professionItems.find(key);
+            if (itemItr == _professionItems.end())
+                continue;
+            for (ProfessionItem const& item : itemItr->second)
+            {
+                std::string itemName;
+                if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item.ItemId))
+                {
+                    itemName = proto->GetName(player->GetSession()->GetSessionDbcLocale());
+                    if (itemName.empty())
+                        itemName = proto->GetDefaultLocaleName();
+                }
+                if (itemName.empty())
+                    itemName = "Item " + std::to_string(item.ItemId);
+                itemName = Sanitize(itemName);
+                bool const collected = professionCollected.count(item.ItemId) != 0;
+                auto const bagCountItr = professionBagCounts.find(item.ItemId);
+                bool const canCollect = !collected && bagCountItr != professionBagCounts.end() && bagCountItr->second > 0;
+                SendAddonLine(player, "G|" + seq + "|" + item.ProfessionKey + "|" + std::to_string(item.Kind) + "|"
+                    + std::to_string(item.ItemId) + "|" + std::to_string(item.ItemLevel) + "|"
+                    + (collected ? "1" : "0") + "|" + (canCollect ? "1" : "0") + "|" + itemName);
+            }
+        }
         SendAddonLine(player, "E|" + seq);
+    }
+
+    void HandleCollectItem(Player* player, std::string const& seq, uint32 itemId)
+    {
+        if (!player || !player->GetSession() || player->GetSession()->IsBot())
+            return;
+
+        uint32 accountId = player->GetSession()->GetAccountId();
+        auto const fail = [&](std::string const& message)
+        {
+            if (!message.empty())
+                ChatHandler(player->GetSession()).SendSysMessage(message);
+            SendAddonLine(player, "V|" + seq + "|" + std::to_string(itemId) + "|0");
+        };
+
+        if (!_settings.Enabled)
+        {
+            fail("");
+            return;
+        }
+        if (!_professionItemIds.count(itemId))
+        {
+            fail("");
+            return;
+        }
+        if (QueryResult result = CharacterDatabase.PQuery(
+            "SELECT 1 FROM collection_points_profession WHERE AccountID = {} AND ItemID = {}", accountId, itemId))
+        {
+            fail("该物品已经收集过了。");
+            return;
+        }
+
+        std::string itemName;
+        if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId))
+        {
+            itemName = proto->GetName(player->GetSession()->GetSessionDbcLocale());
+            if (itemName.empty())
+                itemName = proto->GetDefaultLocaleName();
+        }
+        if (itemName.empty())
+            itemName = "Item " + std::to_string(itemId);
+
+        // Only bags and bank are consumed: never the copy the character is wearing.
+        Item* ownedItem = nullptr;
+        player->ForEachItem(ItemSearchLocation::Inventory,
+            [&](Item* invItem)
+            {
+                if (!ownedItem && invItem && invItem->GetEntry() == itemId && !invItem->IsInTrade())
+                    ownedItem = invItem;
+                return ownedItem ? ItemSearchCallbackResult::Stop : ItemSearchCallbackResult::Continue;
+            });
+        if (!ownedItem)
+        {
+            fail(Trinity::StringFormat("背包中没有「{}」，无法提交。", itemName));
+            return;
+        }
+
+        if (ownedItem->GetCount() <= 1)
+            player->DestroyItem(ownedItem->GetBagSlot(), ownedItem->GetSlot(), true);
+        else
+        {
+            ownedItem->SetCount(ownedItem->GetCount() - 1);
+            ownedItem->SetState(ITEM_CHANGED, player);
+            if (player->IsInWorld())
+                ownedItem->SendUpdateToPlayer(player);
+        }
+        uint32 const points = _settings.ProfessionItemPoints;
+        CharacterDatabase.DirectPExecute(
+            "INSERT IGNORE INTO collection_points_profession (AccountID, ItemID, Points) VALUES ({}, {}, {})",
+            accountId, itemId, points);
+        if (points)
+            AddBalance(accountId, points);
+
+        ChatHandler(player->GetSession()).SendSysMessage(
+            Trinity::StringFormat("已提交「{}」，获得 {} 积分！", itemName, points));
+
+        std::vector<std::string> newlyCleared;
+        GrantPendingProfessionClears(player, accountId, &newlyCleared);
+        for (std::string const& clearedKey : newlyCleared)
+        {
+            auto const defItr = _professions.find(clearedKey);
+            if (defItr != _professions.end())
+                SendAddonLine(player, "W|" + seq + "|" + clearedKey + "|" + std::to_string(defItr->second.ClearBonus));
+        }
+        TC_LOG_INFO("module.collectionpoints", "account {} submitted profession item {} ({}) (+{} points)",
+            accountId, itemId, itemName, points);
+
+        SendAddonLine(player, "V|" + seq + "|" + std::to_string(itemId) + "|1|"
+            + std::to_string(GetBalance(accountId)) + "|" + std::to_string(GetEarnedTotal(accountId)));
     }
 
     void PrintPlayerList(ChatHandler* handler, Player* player) const
@@ -848,6 +1160,10 @@ private:
     std::unordered_map<uint32, CollectionBoss> _bossByEntry;
     std::map<std::string, StoryChain> _stories;
     std::vector<std::string> _storyOrder;
+    std::map<std::string, ProfessionDef> _professions;
+    std::vector<std::string> _professionOrder;
+    std::unordered_map<std::string, std::vector<ProfessionItem>> _professionItems;
+    std::unordered_set<uint32> _professionItemIds;
 };
 
 class collection_points_world : public WorldScript
@@ -902,6 +1218,8 @@ public:
     {
         CollectionPointsMgr::Instance().SyncAccountTaxi(player);
         CollectionPointsMgr::Instance().GrantPendingStoryRewards(player);
+        if (player && player->GetSession())
+            CollectionPointsMgr::Instance().GrantPendingProfessionClears(player, player->GetSession()->GetAccountId());
     }
 
     void OnQuestStatusChange(Player* player, uint32 /*questId*/) override
@@ -924,13 +1242,32 @@ private:
     {
         if (prefix != "CPS" || !player || !player->GetSession() || player->GetSession()->IsBot())
             return;
-        if (text.size() < 2 || text[0] != 'Q' || text[1] != '|')
+        if (text.size() < 2 || text[1] != '|')
             return;
-        // "Q|<seq>"
-        std::string seq = text.substr(2, 16);
-        if (seq.empty() || seq.find_first_not_of("0123456789abcdef") != std::string::npos)
+        if (text[0] == 'Q')
+        {
+            // "Q|<seq>"
+            std::string seq = text.substr(2, 16);
+            if (seq.empty() || seq.find_first_not_of("0123456789abcdef") != std::string::npos)
+                return;
+            CollectionPointsMgr::Instance().HandleAddonQuery(player, seq);
             return;
-        CollectionPointsMgr::Instance().HandleAddonQuery(player, seq);
+        }
+        if (text[0] == 'C')
+        {
+            // "C|<seq>|<itemId>"
+            std::string rest = text.substr(2);
+            std::size_t sep = rest.find('|');
+            if (sep == std::string::npos || sep == 0 || sep > 16)
+                return;
+            std::string seq = rest.substr(0, sep);
+            if (seq.find_first_not_of("0123456789abcdef") != std::string::npos)
+                return;
+            uint32 itemId = 0;
+            try { itemId = uint32(std::stoul(rest.substr(sep + 1))); }
+            catch (...) { return; }
+            CollectionPointsMgr::Instance().HandleCollectItem(player, seq, itemId);
+        }
     }
 };
 

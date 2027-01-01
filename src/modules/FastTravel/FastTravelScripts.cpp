@@ -2,10 +2,9 @@
  * FastTravel - world map flight point teleport.
  *
  * Players see only the taxi nodes their character has discovered (characters.taximask).
- * The fee is computed from TaxiPath.db2 along the exact shortest route the flight master
- * would use (TaxiPathGraph::GetCompleteNodeRoute + sum of TaxiPathEntry::Cost), starting
- * from the nearest flight point to the player. If the destination is that nearest node,
- * the fee is 0. Communication with the client add-on uses the "FTP" add-on prefix.
+ * Every teleport costs the same flat fee (1 gold); the fee does not depend on distance and
+ * the destination may be the nearest node too. Communication with the client add-on uses
+ * the "FTP" add-on prefix.
  */
 
 #include "ScriptMgr.h"
@@ -54,9 +53,8 @@ std::string NodeName(TaxiNodesEntry const* node, Player const* player)
     return "Flight Point";
 }
 
-// Maps without any flight network node (custom zones such as the Skyborne starter island) have no local origin.
-// When the current continent has no flight point at all, every destination costs the same flat fee instead of a route fare.
-constexpr uint32 NO_LOCAL_FLIGHT_POINT_FEE = 10000; // 1 gold
+// Flat teleport fee for every fast travel, regardless of distance or current continent (1 gold).
+constexpr uint32 FLAT_TELEPORT_FEE = 10000; // 1 gold
 
 uint32 GetNearestNode(Player const* player)
 {
@@ -71,36 +69,6 @@ std::string CurrentLocationName(Player const* player)
     return "Current Location";
 }
 
-// Exact flight master fare: sum of TaxiPath.Cost on the shortest node route.
-bool GetRouteCost(Player const* player, uint32 from, uint32 to, uint32& cost)
-{
-    cost = 0;
-    if (from == to)
-        return true;
-
-    TaxiNodesEntry const* fromNode = sTaxiNodesStore.LookupEntry(from);
-    TaxiNodesEntry const* toNode = sTaxiNodesStore.LookupEntry(to);
-    if (!fromNode || !toNode)
-        return false;
-
-    std::vector<uint32> route;
-    TaxiPathGraph::GetCompleteNodeRoute(fromNode, toNode, player, route);
-    if (route.size() < 2)
-        return false;
-
-    uint32 prev = route.front();
-    for (std::size_t i = 1; i < route.size(); ++i)
-    {
-        uint32 pathId = 0;
-        uint32 stepCost = 0;
-        sObjectMgr->GetTaxiPath(prev, route[i], pathId, stepCost);
-        if (!pathId)
-            return false;
-        cost += stepCost;
-        prev = route[i];
-    }
-    return true;
-}
 
 void SendAddonLine(Player* player, std::string const& line)
 {
@@ -155,18 +123,7 @@ private:
                 if (!player->m_taxi.IsTaximaskNodeKnown(node->ID))
                     continue;
 
-                uint32 cost = 0;
-                if (origin)
-                {
-                    if (!GetRouteCost(player, origin, node->ID, cost))
-                        continue;
-                }
-                else
-                {
-                    cost = NO_LOCAL_FLIGHT_POINT_FEE;
-                }
-
-                SendAddonLine(player, Trinity::StringFormat("U|{}|{}|{}|{}|{}", seq, node->ID, cost,
+                SendAddonLine(player, Trinity::StringFormat("U|{}|{}|{}|{}|{}", seq, node->ID, FLAT_TELEPORT_FEE,
                     NodeName(node, player), node->ContinentID));
             }
         }
@@ -222,20 +179,7 @@ private:
         }
 
         uint32 origin = GetNearestNode(player);
-        uint32 cost = 0;
-        if (origin)
-        {
-            if (!GetRouteCost(player, origin, nodeId, cost))
-            {
-                Reply(player, "3", "No flight route available.");
-                return;
-            }
-        }
-        else
-        {
-            // No flight point on the current continent: flat fee regardless of destination.
-            cost = NO_LOCAL_FLIGHT_POINT_FEE;
-        }
+        uint32 const cost = FLAT_TELEPORT_FEE;
 
         if (!player->HasEnoughMoney(uint64(cost)))
         {

@@ -1,4 +1,4 @@
--- FastTravel: click discovered flight points on the world map to teleport for the exact NPC fare.
+-- FastTravel: click discovered flight points on the world map to teleport for a flat 1 gold fee.
 -- Communication: hidden add-on messages under the "FTP" prefix.
 
 local ADDON, ns = ...
@@ -9,9 +9,9 @@ local L = isCN and {
     title = "飞行点传送",
     confirm = "确认传送",
     cancel = "取消",
-    cost = "费用：%s",
-    costFree = "费用：免费",
-    body = "起点：%s\n终点：%s\n%s",
+    cost = "费用 %s",
+    costFree = "免费",
+    body = "传送到 %s\n费用 %s",
     clickHint = "点击传送",
     notDiscovered = "该飞行点尚未解锁。",
     disabled = "传送功能当前未开启。",
@@ -22,14 +22,14 @@ local L = isCN and {
     cooldown = "传送冷却中，请稍候。",
     failed = "传送失败：%s",
     done = "已传送至 %s",
-    noLocalFlightPoints = "当前大陆没有飞行点，可切换到其他大陆地图查看传送点（固定 %s）。",
+    noLocalFlightPoints = "当前大陆没有飞行点，可切换到其他大陆地图查看传送点（费用固定 %s）。",
 } or {
     title = "Fast Travel",
     confirm = "Teleport",
     cancel = "Cancel",
-    cost = "Cost: %s",
-    costFree = "Cost: Free",
-    body = "From: %s\nTo: %s\n%s",
+    cost = "Cost %s",
+    costFree = "Free",
+    body = "Teleport to %s\nCost %s",
     clickHint = "Click to teleport",
     notDiscovered = "Flight point not discovered.",
     disabled = "Fast travel is disabled on this server.",
@@ -40,7 +40,7 @@ local L = isCN and {
     cooldown = "Please wait before travelling again.",
     failed = "Teleport failed: %s",
     done = "Travelled to %s",
-    noLocalFlightPoints = "There are no flight points on this continent. Switch to another continent's map to view destinations (flat %s).",
+    noLocalFlightPoints = "There are no flight points on this continent. Switch to another continent's map to view destinations (flat fee %s).",
 }
 
 if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
@@ -333,7 +333,7 @@ local function EnsureDialog()
     if dialog then return dialog end
     local f = CreateFrame("Frame", "FastTravelConfirmFrame", UIParent, "BackdropTemplate")
     f:Hide()
-    f:SetSize(340, 190)
+    f:SetSize(260, 130)
     f:SetPoint("CENTER")
     f:SetFrameStrata("FULLSCREEN_DIALOG")
     f:EnableMouse(true)
@@ -345,18 +345,18 @@ local function EnsureDialog()
             insets = { left = 8, right = 8, top = 8, bottom = 8 },
         })
     end
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOP", 0, -16)
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    title:SetPoint("TOP", 0, -14)
     title:SetText(L.title)
     local body = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    body:SetPoint("TOPLEFT", 24, -48)
-    body:SetPoint("BOTTOMRIGHT", -24, 56)
-    body:SetJustifyH("LEFT")
+    body:SetPoint("TOPLEFT", 16, -38)
+    body:SetPoint("BOTTOMRIGHT", -16, 42)
+    body:SetJustifyH("CENTER")
     body:SetJustifyV("TOP")
     f.body = body
     local okBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    okBtn:SetSize(110, 26)
-    okBtn:SetPoint("BOTTOM", -64, 20)
+    okBtn:SetSize(90, 24)
+    okBtn:SetPoint("BOTTOM", -52, 16)
     okBtn:SetText(L.confirm)
     okBtn:SetScript("OnClick", function()
         if selected then
@@ -367,8 +367,8 @@ local function EnsureDialog()
         f:Hide()
     end)
     local cancelBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    cancelBtn:SetSize(90, 26)
-    cancelBtn:SetPoint("BOTTOM", 66, 20)
+    cancelBtn:SetSize(90, 24)
+    cancelBtn:SetPoint("BOTTOM", 52, 16)
     cancelBtn:SetText(L.cancel)
     cancelBtn:SetScript("OnClick", function() f:Hide() end)
     local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
@@ -380,9 +380,8 @@ end
 function ShowConfirm(nodeId, nodeName, cost)
     selected = { id = nodeId, name = nodeName, cost = cost or 0 }
     local f = EnsureDialog()
-    local origin = (pending and pending.originName) or "?"
-    local costText = selected.cost > 0 and string.format(L.cost, FormatMoney(selected.cost)) or L.costFree
-    f.body:SetText(string.format(L.body, origin, nodeName or "", costText))
+    local costText = selected.cost > 0 and FormatMoney(selected.cost) or L.costFree
+    f.body:SetText(string.format(L.body, nodeName or "", costText))
     f:Show()
 end
 

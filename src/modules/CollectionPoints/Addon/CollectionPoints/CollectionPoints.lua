@@ -11,10 +11,24 @@ local L = isCN and {
     tabRaidBoss = "团队副本",
     tabFlightPoint = "飞行点",
     tabClassicStory = "经典剧情",
+    tabProfession = "专业达人",
+    professionProgress = "收集进度：%d/%d",
+    professionClearBonus = "全部收集 +%d 积分",
+    professionGather = "采集物",
+    professionCraft = "制造物",
+    professionCollected = "已领取",
+    professionUncollected = "未领取",
+    professionCollectible = "可收集",
+    professionSubmitTip = "点击提交物品",
+    professionNoItemTip = "背包中没有该物品。",
+    collectConfirmTitle = "确认收集",
+    collectConfirmText = "确定提交「%s」×1 吗？\n提交后物品将从背包中扣除",
+    confirm = "确认",
+    cancel = "取消",
     storyProgress = "已完成：%d/%d",
     storyFaction = { "联盟", "部落", "通用" },
-    storyStatus = { "未开始", "进行中", "已完成" },
-    storyLevel = "等级：%d-%d 级",
+    storyStatus = { "未领取", "进行中", "已领取" },
+    storyLevel = "%d级",
     storyStart = "起始：%s",
     storyNpc = "NPC：%s",
     storyMap = "地图：%s",
@@ -22,7 +36,7 @@ local L = isCN and {
     storyReward = "+%d 积分",
     taxiProgress = "解锁进度：%d/%d",
     taxiReward = "+%s 积分",
-    taxiLocked = "未解锁",
+    taxiLocked = "未领取",
     progress = "击杀进度：%d/%d",
     balance = "积分余额：%s",
     earned = "已通过首领获得：%s",
@@ -46,10 +60,24 @@ local L = isCN and {
     tabRaidBoss = "Raid",
     tabFlightPoint = "Flight Points",
     tabClassicStory = "Classic Story",
+    tabProfession = "Profession Master",
+    professionProgress = "Collected: %d/%d",
+    professionClearBonus = "Full collection +%d pts",
+    professionGather = "Gathering",
+    professionCraft = "Crafting",
+    professionCollected = "Earned",
+    professionUncollected = "Not earned",
+    professionCollectible = "Available",
+    professionSubmitTip = "Click to submit item",
+    professionNoItemTip = "You have none of this item in your bags.",
+    collectConfirmTitle = "Confirm Collection",
+    collectConfirmText = "Submit 1x \"%s\"?\nThe item will be removed from your bags.",
+    confirm = "Confirm",
+    cancel = "Cancel",
     storyProgress = "Completed: %d/%d",
     storyFaction = { "Alliance", "Horde", "Both" },
-    storyStatus = { "Not started", "In progress", "Completed" },
-    storyLevel = "Level: %d-%d",
+    storyStatus = { "Not earned", "In progress", "Earned" },
+    storyLevel = "Level %d",
     storyStart = "Start: %s",
     storyNpc = "NPC: %s",
     storyMap = "Map: %s",
@@ -57,7 +85,7 @@ local L = isCN and {
     storyReward = "+%d pts",
     taxiProgress = "Unlocked: %d/%d",
     taxiReward = "+%s pt",
-    taxiLocked = "Locked",
+    taxiLocked = "Not earned",
     progress = "Killed: %d/%d",
     balance = "Shop points: %s",
     earned = "Earned from bosses: %s",
@@ -154,13 +182,19 @@ local CONTENT_W = 750
 local CARD_W, CARD_H = 146, 209
 -- Flight point and classic story cards use the same store-card art at its native
 -- ratio as the boss cards (146x209); no portrait area, text laid out in the middle.
-local TAXI_CARD_H = 126
-local STORY_CARD_W, STORY_CARD_H = 182, 178
+local TAXI_CARD_H = CARD_W
+local STORY_CARD_W, STORY_CARD_H = CARD_W, 178
 local STORY_CARD_GAP = 7
-local STORY_CARDS_PER_ROW = 4
+local STORY_CARDS_PER_ROW = 5
 local CARD_GAP = 5
 local CARDS_PER_ROW = 5
 local HEADER_H = 28
+-- Profession master item cards: same square size as the flight point cards, 5 per row.
+local ITEM_CARD_W, ITEM_CARD_H = CARD_W, CARD_W
+local ITEM_CARD_GAP = CARD_GAP
+local ITEM_CARDS_PER_ROW = 5
+local PROF_BTN_H, PROF_BTN_GAP = 22, 4
+local PROF_BTNS_PER_ROW = 6
 
 local STORE_MAIN = "Interface\\Store\\Store-Main"
 local STORE_TEX = {
@@ -287,7 +321,7 @@ local function SendQuery()
         return
     end
     local seq = string.format("%x%04x", math.floor(GetTime and GetTime() or 0) % 0xffffff, math.random(0, 0xffff))
-    pending = { seq = seq, expires = (GetTime and GetTime() or 0) + 8, instances = {}, order = {}, total = { balance = "?", earned = "?" }, clearByKey = {}, taxiNodes = {}, stories = {}, storyOrder = {} }
+    pending = { seq = seq, expires = (GetTime and GetTime() or 0) + 8, instances = {}, order = {}, total = { balance = "?", earned = "?" }, clearByKey = {}, taxiNodes = {}, stories = {}, storyOrder = {}, professions = {}, profOrder = {} }
     local channel, me = SelfChannel()
     local ok, res = pcall(send, PREFIX, "Q|" .. seq, channel, me)
     if not ok then
@@ -301,6 +335,119 @@ local function SendQuery()
         if p.status then p.status:SetText("...") end
     end
     if panel and panel.UpdatePoints then panel:UpdatePoints() end
+end
+
+local function SendCollect(itemId)
+    local send = C_ChatInfo and C_ChatInfo.SendAddonMessage or SendAddonMessage
+    if not send or not pending or not pending.seq or not itemId then
+        return
+    end
+    local channel, me = SelfChannel()
+    pcall(send, PREFIX, "C|" .. pending.seq .. "|" .. tostring(itemId), channel, me)
+end
+
+local function RemoveSpecialFrame(name)
+    if not UISpecialFrames then return end
+    for i = #UISpecialFrames, 1, -1 do
+        if UISpecialFrames[i] == name then
+            table.remove(UISpecialFrames, i)
+        end
+    end
+end
+
+local function AddSpecialFrame(name)
+    if not UISpecialFrames then return end
+    for _, existing in ipairs(UISpecialFrames) do
+        if existing == name then return end
+    end
+    table.insert(UISpecialFrames, name)
+end
+
+local confirmDialog
+local function EnsureConfirmDialog()
+    if confirmDialog then return confirmDialog end
+    local okDlg, dlg = pcall(CreateFrame, "Frame", "CollectionPointsCollectConfirm", UIParent, "BackdropTemplate")
+    if not okDlg or not dlg then
+        dlg = CreateFrame("Frame", "CollectionPointsCollectConfirm", UIParent)
+    end
+    dlg:SetSize(380, 180)
+    dlg:SetPoint("CENTER")
+    dlg:SetFrameStrata("FULLSCREEN_DIALOG")
+    dlg:EnableMouse(true)
+    if dlg.SetBackdrop then
+        dlg:SetBackdrop({
+            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+            tile = true, tileSize = 32, edgeSize = 32,
+            insets = { left = 8, right = 8, top = 8, bottom = 8 },
+        })
+    else
+        local bg = Solid(dlg:CreateTexture(nil, "BACKGROUND"))
+        bg:SetAllPoints(dlg)
+        bg:SetVertexColor(0.07, 0.06, 0.05, 0.95)
+    end
+    dlg:Hide()
+    _G.CollectionPointsCollectConfirm = dlg
+
+    local title = SafeFont(dlg, "GameFontNormalLarge", "GameFontNormal")
+    title:SetPoint("TOP", dlg, "TOP", 0, -18)
+    title:SetText(L.collectConfirmTitle)
+    title:SetTextColor(1, 0.82, 0.2)
+    dlg.title = title
+
+    local text = SafeFont(dlg, "GameFontNormal", "GameFontNormal")
+    text:SetPoint("TOP", dlg, "TOP", 0, -48)
+    text:SetWidth(320)
+    text:SetJustifyH("CENTER")
+    text:SetJustifyV("TOP")
+    text:SetTextColor(1, 0.94, 0.75)
+    dlg.text = text
+
+    local confirm = CreateFrame("Button", nil, dlg, "UIPanelButtonTemplate")
+    confirm:SetSize(110, 26)
+    confirm:SetPoint("BOTTOM", dlg, "BOTTOM", -62, 22)
+    confirm:SetText(L.confirm)
+    confirm:SetScript("OnClick", function()
+        local itemId = dlg.itemId
+        dlg:Hide()
+        if itemId then SendCollect(itemId) end
+    end)
+    dlg.confirm = confirm
+
+    local cancel = CreateFrame("Button", nil, dlg, "UIPanelButtonTemplate")
+    cancel:SetSize(110, 26)
+    cancel:SetPoint("BOTTOM", dlg, "BOTTOM", 62, 22)
+    cancel:SetText(L.cancel)
+    cancel:SetScript("OnClick", function() dlg:Hide() end)
+    dlg.cancel = cancel
+
+    -- ESC closes only the top-most dialog: while the confirm box is shown the main panel
+    -- is taken out of UISpecialFrames (and restored when the box hides).
+    dlg:SetScript("OnShow", function(self)
+        RemoveSpecialFrame("CollectionPointsFrame")
+        AddSpecialFrame("CollectionPointsCollectConfirm")
+        -- 覆盖在成就面板之上：同一 strata 下按面板当前层级 +10 抬高弹框
+        self:SetFrameStrata("FULLSCREEN_DIALOG")
+        local base = (_G.CollectionPointsFrame and _G.CollectionPointsFrame.GetFrameLevel and _G.CollectionPointsFrame:GetFrameLevel()) or 0
+        self:SetFrameLevel(base + 10)
+        self:Raise()
+        if self.text then self.text:Show() end
+        if self.title then self.title:Show() end
+    end)
+    dlg:SetScript("OnHide", function()
+        RemoveSpecialFrame("CollectionPointsCollectConfirm")
+        AddSpecialFrame("CollectionPointsFrame")
+    end)
+
+    confirmDialog = dlg
+    return dlg
+end
+
+local function ShowCollectConfirm(itemId, itemName, points)
+    local dlg = EnsureConfirmDialog()
+    dlg.itemId = itemId
+    dlg.text:SetText(string.format(L.collectConfirmText, itemName or tostring(itemId), points or 1))
+    dlg:Show()
 end
 
 local function InstanceData(key)
@@ -356,6 +503,80 @@ local function OnLine(text)
                 claimed = (m == "1"),
             }
             pending.storyOrder[#pending.storyOrder + 1] = a
+        end
+    elseif tag == "J" then
+        local key = a
+        if key and pending.professions then
+            if not pending.professions[key] then
+                pending.professions[key] = {
+                    key = key,
+                    name = Sanitize(b),
+                    ordering = tonumber(c) or 0,
+                    points = tonumber(d) or 1,
+                    clearBonus = tonumber(e) or 0,
+                    clearEarned = (g == "1"),
+                    items = {},
+                    byItem = {},
+                }
+                pending.profOrder[#pending.profOrder + 1] = key
+            else
+                local p = pending.professions[key]
+                p.name = Sanitize(b)
+                p.ordering = tonumber(c) or p.ordering
+                p.points = tonumber(d) or p.points
+                p.clearBonus = tonumber(e) or p.clearBonus
+                p.clearEarned = (g == "1")
+            end
+        end
+    elseif tag == "W" then
+        local prof = pending.professions and pending.professions[a]
+        if prof then
+            prof.clearEarned = true
+            if panel and panel:IsShown() then
+                panel:UpdatePoints()
+                panel:RenderActive()
+            end
+        end
+    elseif tag == "G" then
+        local prof = pending.professions and pending.professions[a]
+        if prof then
+            local itemId = tonumber(c) or 0
+            if itemId > 0 then
+                local entry = {
+                    item = itemId,
+                    kind = tonumber(b) or 0,
+                    level = tonumber(d) or 0,
+                    earned = (e == "1"),
+                    canCollect = (g == "1"),
+                    name = Sanitize(h),
+                }
+                prof.items[#prof.items + 1] = entry
+                prof.byItem[itemId] = entry
+            end
+        end
+    elseif tag == "V" then
+        local itemId = tonumber(a)
+        if itemId and pending.professions then
+            if b == "1" then
+                for _, prof in pairs(pending.professions) do
+                    local entry = prof.byItem[itemId]
+                    if entry then
+                        entry.earned = true
+                        entry.canCollect = false
+                    end
+                end
+                if c then pending.total.balance = c end
+                if d then pending.total.earned = d end
+            else
+                for _, prof in pairs(pending.professions) do
+                    local entry = prof.byItem[itemId]
+                    if entry then entry.canCollect = false end
+                end
+            end
+            if panel and panel:IsShown() then
+                panel:UpdatePoints()
+                panel:RenderActive()
+            end
         end
     elseif tag == "E" then
         pending.done = true
@@ -446,16 +667,12 @@ local function EnsureCard(f)
 
         CardBackground(c)
 
-        -- icon (flat by default) and gold frame shared by the lazy 3D boss model
+        -- icon (flat by default), shared by the lazy 3D boss model; no circular border
         local icon = c:CreateTexture(nil, "ARTWORK")
         icon:SetSize(88, 88)
         icon:SetPoint("TOP", c, "TOP", 0, -14)
         icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
         c.icon = icon
-        local border = StoreTex(c, "ARTWORK", "itemIconBorder", 1)
-        border:SetSize(104, 104)
-        border:SetPoint("CENTER", icon, "CENTER", 0, 0)
-        c.border = border
 
         local selected = StoreTex(c, "ARTWORK", "cardSelected", 1)
         selected:SetAllPoints(c)
@@ -520,18 +737,18 @@ local function EnsureTaxiCard(f)
         dark:Hide()
         c.dark = dark
         local name = SafeFont(c, "GameFontNormalMed3", "GameFontNormalSmall")
-        name:SetPoint("TOP", c, "TOP", 0, -16)
+        name:SetPoint("TOP", c, "TOP", 0, -18)
         name:SetWidth(CARD_W - 16)
         name:SetJustifyH("CENTER")
         name:SetJustifyV("TOP")
         c.name = name
         local pts = SafeFont(c, "GameFontNormalMed2", "GameFontNormalSmall")
-        pts:SetPoint("BOTTOM", c, "BOTTOM", 0, 36)
+        pts:SetPoint("BOTTOM", c, "BOTTOM", 0, 48)
         pts:SetWidth(CARD_W - 16)
         pts:SetJustifyH("CENTER")
         c.points = pts
         local status = SafeFont(c, "GameFontNormalSmall2", "GameFontNormalSmall")
-        status:SetPoint("BOTTOM", c, "BOTTOM", 0, 14)
+        status:SetPoint("BOTTOM", c, "BOTTOM", 0, 26)
         status:SetWidth(CARD_W - 16)
         status:SetJustifyH("CENTER")
         c.status = status
@@ -620,6 +837,114 @@ local function EnsureStoryCard(f)
         c:SetScript("OnLeave", function(self)
             self.hover:Hide()
             GameTooltip:Hide()
+        end)
+        f.cards[i] = c
+    end
+    c:Show()
+    return c
+end
+
+local function ItemIconTexture(itemId)
+    if C_Item and C_Item.GetItemIconByID then
+        local ok, icon = pcall(C_Item.GetItemIconByID, itemId)
+        if ok and icon then return icon end
+    end
+    if GetItemIcon then
+        local ok, icon = pcall(GetItemIcon, itemId)
+        if ok and icon then return icon end
+    end
+    if GetItemInfo then
+        local ok, _, _, _, _, _, _, _, _, _, tex = pcall(GetItemInfo, itemId)
+        if ok and tex then return tex end
+    end
+    return "Interface\\Icons\\INV_Misc_QuestionMark"
+end
+
+-- Square profession master item card (same size as flight point cards): icon on top,
+-- then item name, +points and collected state, all centred so text has room.
+local function EnsureItemCard(f)
+    f.cardIdx = f.cardIdx + 1
+    local i = f.cardIdx
+    local c = f.cards[i]
+    if not c then
+        c = CreateFrame("Button", nil, f.content)
+        c:SetSize(ITEM_CARD_W, ITEM_CARD_H)
+        if c.RegisterForClicks then
+            pcall(c.RegisterForClicks, c, "LeftButtonUp")
+        end
+        CardBackground(c)
+        local selected = StoreTex(c, "ARTWORK", "cardSelected", 1)
+        selected:SetAllPoints(c)
+        selected:SetBlendMode("ADD")
+        selected:Hide()
+        c.selected = selected
+        local dark = Solid(c:CreateTexture(nil, "ARTWORK", nil, 2))
+        dark:SetAllPoints(c)
+        dark:SetVertexColor(0, 0, 0, 0.45)
+        dark:Hide()
+        c.dark = dark
+        local icon = c:CreateTexture(nil, "ARTWORK")
+        icon:SetSize(42, 42)
+        icon:SetPoint("TOP", c, "TOP", 0, -10)
+        icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        c.icon = icon
+
+        local name = SafeFont(c, "GameFontNormalSmall", "GameFontNormalSmall")
+        name:SetPoint("TOP", c, "TOP", 0, -58)
+        name:SetWidth(ITEM_CARD_W - 14)
+        name:SetHeight(30)
+        name:SetJustifyH("CENTER")
+        name:SetJustifyV("TOP")
+        c.name = name
+
+        local pts = SafeFont(c, "GameFontNormalSmall", "GameFontNormalSmall")
+        pts:SetPoint("BOTTOM", c, "BOTTOM", 0, 30)
+        pts:SetWidth(ITEM_CARD_W - 14)
+        pts:SetJustifyH("CENTER")
+        c.points = pts
+
+        local status = SafeFont(c, "GameFontNormalSmall", "GameFontNormalSmall")
+        status:SetPoint("BOTTOM", c, "BOTTOM", 0, 10)
+        status:SetWidth(ITEM_CARD_W - 14)
+        status:SetJustifyH("CENTER")
+        c.status = status
+
+        local hover = StoreTex(c, "ARTWORK", "cardHover", 2)
+        hover:SetAllPoints(c)
+        hover:SetBlendMode("ADD")
+        hover:Hide()
+        c.hover = hover
+
+        c:SetScript("OnEnter", function(self)
+            self.hover:Show()
+            if GameTooltip and self.itemId then
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:ClearLines()
+                GameTooltip:AddLine(self.itemName or tostring(self.itemId), 1, 1, 1)
+                if not self.earned then
+                    if self.canCollect then
+                        GameTooltip:AddLine(L.professionSubmitTip, 1, 0.82, 0.2)
+                    else
+                        GameTooltip:AddLine(L.professionNoItemTip, 0.65, 0.60, 0.52)
+                    end
+                end
+                GameTooltip:Show()
+            end
+        end)
+        c:SetScript("OnLeave", function(self)
+            self.hover:Hide()
+            if GameTooltip then GameTooltip:Hide() end
+        end)
+        c:SetScript("OnClick", function(self, button)
+            if button ~= "LeftButton" or self.earned or not self.itemId then
+                return
+            end
+            if self.canCollect then
+                local ok, err = pcall(ShowCollectConfirm, self.itemId, self.itemName, self.rewardPoints or 1)
+                if not ok then Out("confirm error: " .. tostring(err)) end
+            else
+                Out(L.professionNoItemTip)
+            end
         end)
         f.cards[i] = c
     end
@@ -985,7 +1310,6 @@ local function EnsurePanel()
                     card.icon:SetTexture(iconTex)
                     card.icon:SetDesaturated(not boss.earned)
                     card.icon:Show()
-                    card.border:Show()
                     card.selected:SetShown(boss.earned)
                     card.dark:SetShown(not boss.earned)
                     if card.model then
@@ -1232,7 +1556,7 @@ local function EnsurePanel()
                     card.name:SetText(node.prefix)
                     card.points:SetText(string.format(L.taxiReward, tostring(node.reward or 1)))
                     card.points:SetTextColor(1, 0.82, 0.2)
-                    card.status:SetText(node.earned and L.earnedMark or L.taxiLocked)
+                    card.status:SetText(node.earned and L.earnedMark or L.notEarnedMark)
                     if node.earned then
                         card.name:SetTextColor(1, 1, 1)
                         card.status:SetTextColor(0.42, 1, 0.48)
@@ -1356,10 +1680,9 @@ local function EnsurePanel()
                         col * (STORY_CARD_W + STORY_CARD_GAP), -row * (STORY_CARD_H + STORY_CARD_GAP))
                     card.name:SetText(node.name)
                     local factionName = L.storyFaction[node.faction + 1] or L.storyFaction[3]
-                    local maxLv = (node.maxLevel and node.maxLevel > 0) and node.maxLevel or node.minLevel
                     card.storyNode = node
-                    card.levelFaction:SetText(string.format(L.storyLevel, node.minLevel, maxLv) .. "  " .. factionName)
-                    card.status:SetText(L.storyStatus[node.status + 1] or L.storyStatus[1])
+                    card.levelFaction:SetText(string.format(L.storyLevel, node.minLevel) .. "  " .. factionName)
+                    card.status:SetText(L.storyStatus[node.status + 1] or L.notEarnedMark)
                     if node.status == 2 then
                         card.status:SetTextColor(0.42, 1, 0.48)
                         card.name:SetTextColor(1, 1, 1)
@@ -1390,8 +1713,315 @@ local function EnsurePanel()
         return page
     end
 
+    local function CreateProfessionPage(key, caption)
+        local page = f:AddPage(key, caption)
+        page.kind = 4
+        page.selectedProfession = nil
+        page.profButtons = {}
+
+        local progress = SafeFont(page, "GameFontNormalMed2", "GameFontNormal")
+        progress:SetPoint("TOPLEFT", page, "TOPLEFT", 8, -6)
+        progress:SetWidth(200)
+        progress:SetJustifyH("LEFT")
+        progress:SetTextColor(1, 0.82, 0.2)
+        page.progress = progress
+
+        local status = SafeFont(page, "GameFontHighlightSmall2", "GameFontNormalSmall")
+        status:SetPoint("TOPLEFT", page, "TOPLEFT", 214, -7)
+        status:SetWidth(CONTENT_W - 222)
+        status:SetJustifyH("RIGHT")
+        page.status = status
+
+        local profBar = CreateFrame("Frame", nil, page)
+        profBar:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -32)
+        profBar:SetSize(CONTENT_W, PROF_BTN_H * 2 + PROF_BTN_GAP)
+        page.profBar = profBar
+
+        local scroll = CreateFrame("ScrollFrame", "CollectionPointsScroll_" .. key, page, "UIPanelScrollFrameTemplate")
+        scroll:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -(32 + PROF_BTN_H * 2 + PROF_BTN_GAP + 8))
+        scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", -22, 0)
+        local scrollBar = scroll.ScrollBar or (scroll:GetName() and _G[scroll:GetName() .. "ScrollBar"])
+        if scrollBar then
+            scrollBar:ClearAllPoints()
+            scrollBar:SetPoint("TOPLEFT", scroll, "TOPRIGHT", 0, -16)
+            scrollBar:SetPoint("BOTTOMLEFT", scroll, "BOTTOMRIGHT", 0, 16)
+        end
+        local content = CreateFrame("Frame", nil, scroll)
+        content:SetSize(CONTENT_W, 20)
+        scroll:SetScrollChild(content)
+        page.scroll = scroll
+        page.content = content
+        page.cards = {}
+        page.subs = {}
+        page.cardIdx = 0
+        page.subIdx = 0
+        page.UpdateModels = function() end
+
+        local function ScrollBy(delta)
+            if scroll.UpdateScrollChildRect then scroll:UpdateScrollChildRect() end
+            local max = scroll:GetVerticalScrollRange() or 0
+            local v = (scroll:GetVerticalScroll() or 0) - delta * 72
+            if v < 0 then v = 0 end
+            if v > max then v = max end
+            scroll:SetVerticalScroll(v)
+        end
+        page:EnableMouseWheel(true)
+        page:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+        scroll:EnableMouseWheel(true)
+        scroll:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+        content:EnableMouseWheel(true)
+        content:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+
+        local function EnsureProfButton(index)
+            local b = page.profButtons[index]
+            if not b then
+                b = CreateFrame("Button", nil, profBar)
+                local cols = PROF_BTNS_PER_ROW
+                local gap = 4
+                local w = math.floor((CONTENT_W - gap * (cols - 1)) / cols)
+                b:SetSize(w, PROF_BTN_H)
+                local bg = Solid(b:CreateTexture(nil, "BACKGROUND"))
+                bg:SetAllPoints(b)
+                bg:SetVertexColor(0.10, 0.08, 0.06, 0.75)
+                b.bg = bg
+                -- thin default border (4 edges) so each profession button reads as its own category tile
+                local edge = b:CreateTexture(nil, "BORDER")
+                edge:SetColorTexture(1, 1, 1, 1)
+                b.edge = edge
+                local edges = {}
+                for i = 1, 4 do
+                    local t = b:CreateTexture(nil, "BORDER")
+                    if t.SetColorTexture then t:SetColorTexture(1, 1, 1, 1) else t:SetTexture("Interface\\Buttons\\WHITE8X8") end
+                    if i == 1 then t:SetPoint("TOPLEFT"); t:SetPoint("TOPRIGHT"); t:SetHeight(1)
+                    elseif i == 2 then t:SetPoint("BOTTOMLEFT"); t:SetPoint("BOTTOMRIGHT"); t:SetHeight(1)
+                    elseif i == 3 then t:SetPoint("TOPLEFT"); t:SetPoint("BOTTOMLEFT"); t:SetWidth(1)
+                    else t:SetPoint("TOPRIGHT"); t:SetPoint("BOTTOMRIGHT"); t:SetWidth(1) end
+                    t:SetVertexColor(0.45, 0.36, 0.22, 0.9)
+                    edges[i] = t
+                end
+                b.edges = edges
+                edge:Hide()
+                local label = SafeFont(b, "GameFontNormalSmall", "GameFontNormalSmall")
+                label:SetPoint("CENTER", 0, 0)
+                label:SetJustifyH("CENTER")
+                b.label = label
+                -- red dot shown when this profession has at least one item in "collectible" state
+                local dot = b:CreateTexture(nil, "OVERLAY")
+                if dot.SetColorTexture then dot:SetColorTexture(1, 0.15, 0.15, 1) else dot:SetTexture("Interface\\Buttons\\WHITE8X8") end
+                dot:SetSize(8, 8)
+                dot:SetPoint("TOPRIGHT", b, "TOPRIGHT", -4, -4)
+                dot:Hide()
+                b.dot = dot
+                b:SetScript("OnClick", function()
+                    if b.profKey then page:SelectProfession(b.profKey) end
+                end)
+                b:SetScript("OnEnter", function(self)
+                    if self.profKey ~= page.selectedProfession then
+                        self.bg:SetVertexColor(0.16, 0.13, 0.09, 0.85)
+                        for _, t in ipairs(self.edges or {}) do t:SetVertexColor(0.62, 0.50, 0.30, 1) end
+                    end
+                end)
+                b:SetScript("OnLeave", function(self)
+                    if self.profKey ~= page.selectedProfession then
+                        self.bg:SetVertexColor(0.10, 0.08, 0.06, 0.75)
+                        for _, t in ipairs(self.edges or {}) do t:SetVertexColor(0.45, 0.36, 0.22, 0.9) end
+                    end
+                end)
+                page.profButtons[index] = b
+            end
+            return b
+        end
+
+        function page:SelectProfession(profKey)
+            if self.selectedProfession == profKey then return end
+            self.selectedProfession = profKey
+            if self.scroll then self.scroll:SetVerticalScroll(0) end
+            self:Render()
+        end
+
+        local function Clear()
+            for i = 1, #page.cards do page.cards[i]:Hide() end
+            for i = 1, #(page.subs or {}) do page.subs[i]:Hide() end
+            page.cardIdx = 0
+            page.subIdx = 0
+            content:SetHeight(20)
+        end
+
+        function page:Render()
+            Clear()
+            panel:UpdatePoints()
+            panel:UpdateProgress(self.kind)
+            if not pending then
+                self.status:SetText(L.noData)
+                return
+            end
+            if pending.disabled then
+                self.status:SetText(L.disabled)
+                return
+            end
+            if not pending.done then
+                if pending.expires > 0 and (GetTime and GetTime() or 0) > pending.expires then
+                    pending = nil
+                    panel:UpdatePoints()
+                    panel:UpdateProgress(self.kind)
+                    self.status:SetText(L.timeout)
+                    return
+                end
+                self.status:SetText("...")
+                return
+            end
+            self.status:SetText("")
+
+            local keys = {}
+            for _, k in ipairs(pending.profOrder or {}) do
+                if pending.professions[k] then keys[#keys + 1] = k end
+            end
+            table.sort(keys, function(x, y)
+                local ox = pending.professions[x].ordering or 0
+                local oy = pending.professions[y].ordering or 0
+                if ox ~= oy then return ox < oy end
+                return x < y
+            end)
+            if #keys == 0 then
+                self.status:SetText(L.noData)
+                return
+            end
+
+            if not self.selectedProfession or not pending.professions[self.selectedProfession] then
+                self.selectedProfession = keys[1]
+            end
+
+            for idx, k in ipairs(keys) do
+                local prof = pending.professions[k]
+                local b = EnsureProfButton(idx)
+                local col = (idx - 1) % PROF_BTNS_PER_ROW
+                local row = math.floor((idx - 1) / PROF_BTNS_PER_ROW)
+                b:ClearAllPoints()
+                b:SetPoint("TOPLEFT", profBar, "TOPLEFT", col * (b:GetWidth() + 4), -row * (PROF_BTN_H + PROF_BTN_GAP))
+                b.profKey = k
+                b.label:SetText(prof.name)
+                local hasCollectible = false
+                for _, it in ipairs(prof.items or {}) do
+                    if it.canCollect then hasCollectible = true; break end
+                end
+                b.dot:SetShown(hasCollectible)
+                if k == self.selectedProfession then
+                    b.bg:SetVertexColor(0.30, 0.22, 0.08, 0.95)
+                    b.label:SetTextColor(1, 0.82, 0.2)
+                    for _, t in ipairs(b.edges or {}) do t:SetVertexColor(1, 0.82, 0.2, 1) end
+                else
+                    b.bg:SetVertexColor(0.10, 0.08, 0.06, 0.75)
+                    b.label:SetTextColor(0.78, 0.72, 0.62)
+                    for _, t in ipairs(b.edges or {}) do t:SetVertexColor(0.45, 0.36, 0.22, 0.9) end
+                end
+                b:Show()
+            end
+            for idx = #keys + 1, #self.profButtons do
+                self.profButtons[idx]:Hide()
+            end
+
+            local prof = pending.professions[self.selectedProfession]
+            if prof.clearBonus and prof.clearBonus > 0 then
+                self.status:SetText(string.format(L.professionClearBonus, prof.clearBonus) .. "  "
+                    .. (prof.clearEarned and L.earnedMark or L.notEarnedMark))
+                if prof.clearEarned then
+                    self.status:SetTextColor(0.45, 1, 0.5)
+                else
+                    self.status:SetTextColor(0.68, 0.68, 0.72)
+                end
+            else
+                self.status:SetText("")
+            end
+            local cur = 0
+            local function countEarned(list)
+                local done = 0
+                for _, it in ipairs(list) do if it.earned then done = done + 1 end end
+                return done
+            end
+            for _, kindInfo in ipairs({ { kind = 0, label = L.professionGather }, { kind = 1, label = L.professionCraft } }) do
+                local list = {}
+                for _, it in ipairs(prof.items or {}) do
+                    if it.kind == kindInfo.kind then list[#list + 1] = it end
+                end
+                if #list > 0 then
+                    local sub = EnsureSubHeader(self)
+                    sub:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -cur)
+                    sub.label:SetText(string.format("%s   %s", kindInfo.label,
+                        string.format(L.professionProgress, countEarned(list), #list)))
+                    cur = cur + SUBHEADER_H + 4
+                    for idx, it in ipairs(list) do
+                        local col = (idx - 1) % ITEM_CARDS_PER_ROW
+                        local row = math.floor((idx - 1) / ITEM_CARDS_PER_ROW)
+                        local card = EnsureItemCard(self)
+                        card:SetPoint("TOPLEFT", content, "TOPLEFT",
+                            col * (ITEM_CARD_W + ITEM_CARD_GAP), -(cur + row * (ITEM_CARD_H + ITEM_CARD_GAP)))
+                        card.itemId = it.item
+                        card.itemName = it.name
+                        card.rewardPoints = prof.points or 1
+                        card.earned = it.earned
+                        card.canCollect = it.canCollect and not it.earned
+                        local iconTex = ItemIconTexture(it.item)
+                        if not iconTex and C_Item and C_Item.RequestLoadItemDataByID then
+                            pcall(C_Item.RequestLoadItemDataByID, it.item)
+                        end
+                        card.icon:SetTexture(iconTex or "Interface\\Icons\\INV_Misc_QuestionMark")
+                        card.icon:SetDesaturated(not it.earned and not card.canCollect)
+                        card.icon:SetAlpha(it.earned and 1 or (card.canCollect and 1 or 0.8))
+                        card.name:SetText(it.name)
+                        card.points:SetText(string.format(L.pts, card.rewardPoints))
+                        card.points:SetTextColor(1, 0.82, 0.2)
+                        if it.earned then
+                            card.status:SetText(L.earnedMark)
+                            card.name:SetTextColor(1, 1, 1)
+                            card.status:SetTextColor(0.42, 1, 0.48)
+                            card.selected:Show()
+                            card.dark:Hide()
+                        elseif card.canCollect then
+                            card.status:SetText(L.professionCollectible)
+                            card.name:SetTextColor(1, 0.94, 0.75)
+                            card.status:SetTextColor(0.85, 0.75, 0.45)
+                            card.selected:Hide()
+                            card.dark:Hide()
+                        else
+                            card.status:SetText(L.notEarnedMark)
+                            card.name:SetTextColor(0.78, 0.72, 0.62)
+                            card.status:SetTextColor(0.65, 0.60, 0.52)
+                            card.selected:Hide()
+                            card.dark:Show()
+                        end
+                    end
+                    cur = cur + math.ceil(#list / ITEM_CARDS_PER_ROW) * (ITEM_CARD_H + ITEM_CARD_GAP) + 6
+                end
+            end
+            content:SetHeight(math.max(cur + 4, 20))
+            if scroll.UpdateScrollChildRect then scroll:UpdateScrollChildRect() end
+        end
+
+        return page
+    end
+
     -- progress for the given kind: killed / total bosses (raids follow the current reset period)
     function f:UpdateProgress(kind)
+        if kind == 4 then
+            local done, total = 0, 0
+            if pending and pending.done and pending.professions then
+                for _, key in ipairs(pending.profOrder or {}) do
+                    local prof = pending.professions[key]
+                    if prof then
+                        for _, it in ipairs(prof.items or {}) do
+                            total = total + 1
+                            if it.earned then done = done + 1 end
+                        end
+                    end
+                end
+            end
+            for _, t in ipairs(self.tabs) do
+                if t.page.kind == kind and t.page.progress then
+                    t.page.progress:SetText(string.format(L.professionProgress, done, total))
+                end
+            end
+            return
+        end
         if kind == 3 then
             local done, total = 0, 0
             if pending and pending.done and pending.storyOrder then
@@ -1440,6 +2070,7 @@ local function EnsurePanel()
     f.storyPage = CreateStoryPage("classicstory", L.tabClassicStory, 3)
     f.dungeonPage = CreateBossPage("dungeonboss", L.tabDungeonBoss, 0)
     f.raidPage = CreateBossPage("raidboss", L.tabRaidBoss, 1)
+    f.professionPage = CreateProfessionPage("profession", L.tabProfession)
 
     f:SetScript("OnShow", function(self)
         self:SelectTab(self.activeTab or "flightpoint")
