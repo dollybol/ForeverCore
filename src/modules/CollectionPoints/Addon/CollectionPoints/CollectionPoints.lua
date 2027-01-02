@@ -12,6 +12,9 @@ local L = isCN and {
     tabFlightPoint = "飞行点",
     tabClassicStory = "经典剧情",
     tabProfession = "专业达人",
+    tabBounty = "赏金猎人",
+    bountyRareElite = "稀有精英",
+    bountyLevelRange = "%d-%d级",
     professionProgress = "收集进度：%d/%d",
     professionClearBonus = "全部收集 +%d 积分",
     professionGather = "采集物",
@@ -61,6 +64,9 @@ local L = isCN and {
     tabFlightPoint = "Flight Points",
     tabClassicStory = "Classic Story",
     tabProfession = "Profession Master",
+    tabBounty = "Bounty Hunter",
+    bountyRareElite = "Rare Elite",
+    bountyLevelRange = "Level %d-%d",
     professionProgress = "Collected: %d/%d",
     professionClearBonus = "Full collection +%d pts",
     professionGather = "Gathering",
@@ -321,7 +327,7 @@ local function SendQuery()
         return
     end
     local seq = string.format("%x%04x", math.floor(GetTime and GetTime() or 0) % 0xffffff, math.random(0, 0xffff))
-    pending = { seq = seq, expires = (GetTime and GetTime() or 0) + 8, instances = {}, order = {}, total = { balance = "?", earned = "?" }, clearByKey = {}, taxiNodes = {}, stories = {}, storyOrder = {}, professions = {}, profOrder = {} }
+    pending = { seq = seq, expires = (GetTime and GetTime() or 0) + 12, instances = {}, order = {}, total = { balance = "?", earned = "?" }, clearByKey = {}, taxiNodes = {}, stories = {}, storyOrder = {}, professions = {}, profOrder = {}, rares = {}, rareOrder = {} }
     local channel, me = SelfChannel()
     local ok, res = pcall(send, PREFIX, "Q|" .. seq, channel, me)
     if not ok then
@@ -577,6 +583,26 @@ local function OnLine(text)
                 panel:UpdatePoints()
                 panel:RenderActive()
             end
+        end
+    elseif tag == "R" then
+        local entry = tonumber(c)
+        if entry and entry > 0 and pending.rares then
+            local rare = {
+                mapId = tonumber(a) or 0,
+                mapName = Sanitize(b),
+                entry = entry,
+                name = Sanitize(d),
+                minLevel = tonumber(e) or 0,
+                maxLevel = tonumber(g) or 0,
+                points = tonumber(h) or 1,
+                earned = (i == "1"),
+                displayId = tonumber(j) or 0,
+                classification = tonumber(k) or 0,
+            }
+            if not pending.rares[entry] then
+                pending.rareOrder[#pending.rareOrder + 1] = entry
+            end
+            pending.rares[entry] = rare
         end
     elseif tag == "E" then
         pending.done = true
@@ -952,6 +978,18 @@ local function EnsureItemCard(f)
     return c
 end
 
+-- Explicit full-body framing for all 3D card models. SetCamera(0) is the facial/portrait
+-- camera; SetCamera(1) alone can be reset when an M2 finishes loading asynchronously or
+-- when the model is one of the HD-remastered NPC meshes, so also apply SetPortraitZoom(0).
+local function ApplyFullBodyCamera(model)
+    if not model then return end
+    if model.SetCamera then pcall(model.SetCamera, model, 1) end
+    if model.SetPortraitZoom then pcall(model.SetPortraitZoom, model, 0) end
+    -- HD-remastered NPC meshes (FileDataID >= 1000000, e.g. VanCleef / Marisa du'Paige)
+    -- carry a close-up default camera; pull back so the whole body fits the card.
+    if model.SetCamDistanceScale then pcall(model.SetCamDistanceScale, model, 1.5) end
+end
+
 -- 3D boss model on a card, created only the first time the card is visible in the scroll view.
 -- Loading a PlayerModel's creature model reads the client's M2/texture files, so doing it for all
 -- 200+ cards at once made opening the panel very slow; off-screen cards keep the flat icon only.
@@ -965,11 +1003,17 @@ local function EnsureCardModel(card)
     end
     model:SetSize(100, 100)
     model:SetPoint("CENTER", card.icon, "CENTER", 0, 0)
-    if model.SetCamera then pcall(model.SetCamera, model, 0) end
+    ApplyFullBodyCamera(model)
     -- Keep the flat icon visible until the model has actually loaded (a custom boss display may
     -- arrive as a hotfix push a moment after SetCreature); hide it only once the model fires.
     model:SetScript("OnModelLoaded", function()
         card.modelReady = true
+        ApplyFullBodyCamera(model)
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.08, function()
+                if card.model and model.modelShown then ApplyFullBodyCamera(model) end
+            end)
+        end
         if card.modelShown then card.icon:Hide() end
     end)
     card.model = model
@@ -1356,7 +1400,7 @@ local function EnsurePanel()
                             card.modelReady = false
                             local entry = card.bossEntry
                             pcall(model.SetCreature, model, entry)
-                            if model.SetCamera then pcall(model.SetCamera, model, 0) end
+                            ApplyFullBodyCamera(model)
                             -- Custom Forever bosses' display rows can be pushed as hotfixes the client
                             -- applies a moment later; re-issue the lookup so the model box fills in.
                             if C_Timer and C_Timer.After then
@@ -1365,7 +1409,7 @@ local function EnsurePanel()
                                         if card.modelEntry ~= entry or not card.modelShown or card.modelReady then return end
                                         if not card.model then return end
                                         pcall(card.model.SetCreature, card.model, entry)
-                                        if card.model.SetCamera then pcall(card.model.SetCamera, card.model, 0) end
+                                        ApplyFullBodyCamera(card.model)
                                         pcall(card.model.SetAlpha, card.model, card.earned and 1 or 0.45)
                                     end)
                                 end
@@ -2000,8 +2044,318 @@ local function EnsurePanel()
         return page
     end
 
+    -- ----------------------------------------------------------------------------
+    -- Bounty Hunter: wild rare / rare-elite creatures, grouped by continent x 10-level band.
+    -- Cards use the same 3D model look as dungeon bosses, but models come from a small
+    -- fixed pool so opening and scrolling 374+ cards never creates a PlayerModel per card.
+    -- ----------------------------------------------------------------------------
+    local BOUNTY_MODEL_POOL = 35
+    local BOUNTY_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
+
+    local function EnsureBountyPoolModel(page, idx)
+        local model = page.modelPool[idx]
+        if model then return model end
+        local ok, m = pcall(CreateFrame, "PlayerModel", nil, page.content)
+        if not ok or not m then return nil end
+        m:SetSize(100, 100)
+        ApplyFullBodyCamera(m)
+        m:SetScript("OnModelLoaded", function(self)
+            local card = self.ownerCard
+            if card then card.modelReady = true end
+            ApplyFullBodyCamera(self)
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0.08, function()
+                    if self.modelShown then ApplyFullBodyCamera(self) end
+                end)
+            end
+            if self.modelShown and card and card.icon then
+                card.icon:Hide()
+            end
+        end)
+        m:Hide()
+        page.modelPool[idx] = m
+        return m
+    end
+
+    local function CreateBountyPage(key, caption, kind)
+        local page = f:AddPage(key, caption)
+        page.kind = kind
+        page.modelPool = {}
+
+        local progress = SafeFont(page, "GameFontNormalMed2", "GameFontNormal")
+        progress:SetPoint("TOPLEFT", page, "TOPLEFT", 8, -6)
+        progress:SetWidth(200)
+        progress:SetJustifyH("LEFT")
+        progress:SetTextColor(1, 0.82, 0.2)
+        page.progress = progress
+
+        local status = SafeFont(page, "GameFontHighlightSmall2", "GameFontNormalSmall")
+        status:SetPoint("TOPLEFT", page, "TOPLEFT", 214, -7)
+        status:SetWidth(CONTENT_W - 222)
+        status:SetJustifyH("LEFT")
+        page.status = status
+
+        local headerLine = StoreTex(page, "ARTWORK", "receiptLine")
+        headerLine:SetHeight(3)
+        headerLine:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -28)
+        headerLine:SetPoint("TOPRIGHT", page, "TOPRIGHT", -36, -28)
+
+        local scroll = CreateFrame("ScrollFrame", "CollectionPointsScroll_" .. key, page, "UIPanelScrollFrameTemplate")
+        scroll:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -34)
+        scroll:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", -22, 0)
+        local scrollBar = scroll.ScrollBar or (scroll:GetName() and _G[scroll:GetName() .. "ScrollBar"])
+        if scrollBar then
+            scrollBar:ClearAllPoints()
+            scrollBar:SetPoint("TOPLEFT", scroll, "TOPRIGHT", 0, -16)
+            scrollBar:SetPoint("BOTTOMLEFT", scroll, "BOTTOMRIGHT", 0, 16)
+        end
+        local content = CreateFrame("Frame", nil, scroll)
+        content:SetSize(CONTENT_W, 20)
+        scroll:SetScrollChild(content)
+        page.scroll = scroll
+        page.content = content
+        page.cards = {}
+        page.bars = {}
+        page.cardIdx = 0
+        page.barIdx = 0
+
+        local function ScrollBy(delta)
+            if scroll.UpdateScrollChildRect then scroll:UpdateScrollChildRect() end
+            local max = scroll:GetVerticalScrollRange() or 0
+            local v = (scroll:GetVerticalScroll() or 0) - delta * 72
+            if v < 0 then v = 0 end
+            if v > max then v = max end
+            scroll:SetVerticalScroll(v)
+        end
+        page:EnableMouseWheel(true)
+        page:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+        scroll:EnableMouseWheel(true)
+        scroll:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+        local prevOnVerticalScroll = scroll:GetScript("OnVerticalScroll")
+        scroll:SetScript("OnVerticalScroll", function(self, offset)
+            if prevOnVerticalScroll then
+                prevOnVerticalScroll(self, offset)
+            elseif self.ScrollBar and self.ScrollBar.SetValue then
+                self.ScrollBar:SetValue(offset)
+            end
+            page:UpdateModels()
+        end)
+        content:EnableMouseWheel(true)
+        content:SetScript("OnMouseWheel", function(_, delta) ScrollBy(delta) end)
+
+        function page:Clear()
+            for i = 1, #self.cards do self.cards[i]:Hide() end
+            for i = 1, #self.bars do self.bars[i]:Hide() end
+            for i = 1, #self.modelPool do self.modelPool[i]:Hide() end
+            self.cardIdx = 0
+            self.barIdx = 0
+            self.content:SetHeight(20)
+        end
+
+        function page:UpdateModels()
+            if not self.scroll then return end
+            local viewH = self.scroll:GetHeight() or 400
+            local top = self.scroll:GetVerticalScroll() or 0
+            local buf = 240
+            local lo = top - buf
+            local hi = top + viewH + buf
+            local used = 0
+            for i = 1, self.cardIdx do
+                local card = self.cards[i]
+                local ctop = card.topOffset or -1
+                if ctop >= lo and (ctop + CARD_H) <= hi then
+                    used = used + 1
+                    if used <= BOUNTY_MODEL_POOL then
+                        local model = EnsureBountyPoolModel(self, used)
+                        if model then
+                            local key = (card.displayId and card.displayId > 0)
+                                and ("D" .. card.displayId) or ("C" .. card.entry)
+                            model.ownerCard = card
+                            if model.lastKey ~= key then
+                                model.lastKey = key
+                                card.modelReady = false
+                                local okDisplay = false
+                                if card.displayId and card.displayId > 0 and model.SetDisplayInfo then
+                                    okDisplay = pcall(model.SetDisplayInfo, model, card.displayId)
+                                end
+                                if not okDisplay then
+                                    pcall(model.SetCreature, model, card.entry)
+                                end
+                                ApplyFullBodyCamera(model)
+                                if C_Timer and C_Timer.After then
+                                    for _, delay in ipairs({ 0.3, 1.0, 2.0 }) do
+                                        C_Timer.After(delay, function()
+                                            if model.lastKey ~= key or not model.modelShown or card.modelReady then return end
+                                            local okRetry = false
+                                            if card.displayId and card.displayId > 0 and model.SetDisplayInfo then
+                                                okRetry = pcall(model.SetDisplayInfo, model, card.displayId)
+                                            end
+                                            if not okRetry then
+                                                pcall(model.SetCreature, model, card.entry)
+                                            end
+                                            ApplyFullBodyCamera(model)
+                                            pcall(model.SetAlpha, model, card.earned and 1 or 0.45)
+                                        end)
+                                    end
+                                end
+                            end
+                            pcall(model.SetAlpha, model, card.earned and 1 or 0.45)
+                            model:SetPoint("CENTER", self.content, "TOPLEFT",
+                                (card.poolX or 0) + CARD_W / 2, -((card.poolY or 0) + 58))
+                            model.modelShown = true
+                            model:Show()
+                            if card.modelReady then
+                                card.icon:Hide()
+                            else
+                                card.icon:Show()
+                            end
+                        end
+                    end
+                end
+            end
+            for idx = used + 1, #self.modelPool do
+                local m = self.modelPool[idx]
+                if m.modelShown then
+                    m.modelShown = false
+                    m:Hide()
+                end
+            end
+        end
+
+        function page:Render()
+            self:Clear()
+            local now = GetTime and GetTime() or 0
+            if not pending then
+                panel:UpdatePoints()
+                panel:UpdateProgress(self.kind)
+                self.status:SetText(L.noData)
+                return
+            end
+            panel:UpdatePoints()
+            panel:UpdateProgress(self.kind)
+            if pending.disabled then
+                self.status:SetText(L.disabled)
+                return
+            end
+            if not pending.done then
+                if pending.expires > 0 and now > pending.expires then
+                    pending = nil
+                    panel:UpdatePoints()
+                    panel:UpdateProgress(self.kind)
+                    self.status:SetText(L.timeout)
+                    return
+                end
+                self.status:SetText("...")
+                return
+            end
+            self.status:SetText("")
+
+            local groupByKey, groups = {}, {}
+            if pending.rares then
+                for _, entry in ipairs(pending.rareOrder or {}) do
+                    local r = pending.rares[entry]
+                    if r then
+                        local band = math.floor(math.max(0, r.minLevel or 1) / 10)
+                        local gkey = (r.mapId or 0) .. ":" .. band
+                        local grp = groupByKey[gkey]
+                        if not grp then
+                            grp = { mapId = r.mapId or 0, mapName = r.mapName or "", band = band, items = {}, done = 0 }
+                            groupByKey[gkey] = grp
+                            groups[#groups + 1] = grp
+                        end
+                        grp.items[#grp.items + 1] = r
+                        if r.earned then grp.done = grp.done + 1 end
+                    end
+                end
+            end
+            table.sort(groups, function(x, y)
+                if x.mapId ~= y.mapId then return x.mapId < y.mapId end
+                return x.band < y.band
+            end)
+
+            local cur = 0
+            for _, grp in ipairs(groups) do
+                table.sort(grp.items, function(x, y)
+                    if x.minLevel ~= y.minLevel then return x.minLevel < y.minLevel end
+                    return x.name < y.name
+                end)
+                local bar = EnsureBar(self)
+                bar:SetPoint("TOPLEFT", self.content, "TOPLEFT", 0, -cur)
+                bar.name:SetText(grp.band >= 6
+                    and string.format("%s · 60+级", grp.mapName)
+                    or string.format("%s · %d-%d级", grp.mapName, grp.band * 10, grp.band * 10 + 9))
+                bar.name:SetTextColor(0.92, 0.80, 0.48)
+                bar.right:SetText(string.format("%d/%d", grp.done, #grp.items))
+                bar.right:SetTextColor(0.68, 0.68, 0.72)
+                cur = cur + HEADER_H + 6
+
+                for idx, r in ipairs(grp.items) do
+                    local col = (idx - 1) % CARDS_PER_ROW
+                    local row = math.floor((idx - 1) / CARDS_PER_ROW)
+                    local px = col * (CARD_W + CARD_GAP)
+                    local py = cur + row * (CARD_H + CARD_GAP)
+                    local card = EnsureCard(self)
+                    card.topOffset = py
+                    card.poolX = px
+                    card.poolY = py
+                    card:SetPoint("TOPLEFT", self.content, "TOPLEFT", px, -py)
+                    card.entry = r.entry
+                    card.displayId = r.displayId or 0
+                    card.earned = r.earned
+                    card.iconTex = BOUNTY_ICON
+                    card.icon:SetTexture(BOUNTY_ICON)
+                    card.icon:SetDesaturated(not r.earned)
+                    card.icon:Show()
+                    card.modelReady = false
+                    card.selected:SetShown(r.earned)
+                    card.dark:SetShown(not r.earned)
+                    local lv = (r.maxLevel and r.maxLevel > r.minLevel)
+                        and string.format(L.bountyLevelRange, r.minLevel, r.maxLevel)
+                        or string.format(L.storyLevel, r.minLevel)
+                    local tag = (r.classification == 2) and (" " .. L.bountyRareElite) or ""
+                    card.name:SetText(r.name .. tag)
+                    card.points:SetText(lv .. "  " .. string.format(L.pts, r.points))
+                    card.points:SetTextColor(1, 0.82, 0.2)
+                    card.status:SetText(r.earned and L.earnedMark or L.notEarnedMark)
+                    if r.earned then
+                        card.name:SetTextColor(1, 1, 1)
+                        card.status:SetTextColor(0.42, 1, 0.48)
+                    else
+                        card.name:SetTextColor(0.78, 0.72, 0.62)
+                        card.status:SetTextColor(0.65, 0.60, 0.52)
+                    end
+                end
+                local rows = math.ceil(#grp.items / CARDS_PER_ROW)
+                cur = cur + rows * (CARD_H + CARD_GAP) + 6
+            end
+            self.content:SetHeight(math.max(cur + 4, 20))
+            if self.scroll.UpdateScrollChildRect then self.scroll:UpdateScrollChildRect() end
+            self:UpdateModels()
+        end
+
+        return page
+    end
+
     -- progress for the given kind: killed / total bosses (raids follow the current reset period)
     function f:UpdateProgress(kind)
+        if kind == 5 then
+            local done, total = 0, 0
+            if pending and pending.done and pending.rares then
+                for _, entry in ipairs(pending.rareOrder or {}) do
+                    local r = pending.rares[entry]
+                    if r then
+                        total = total + 1
+                        if r.earned then done = done + 1 end
+                    end
+                end
+            end
+            for _, t in ipairs(self.tabs) do
+                if t.page.kind == kind and t.page.progress then
+                    t.page.progress:SetText(string.format(L.progress, done, total))
+                end
+            end
+            return
+        end
         if kind == 4 then
             local done, total = 0, 0
             if pending and pending.done and pending.professions then
@@ -2071,6 +2425,7 @@ local function EnsurePanel()
     f.dungeonPage = CreateBossPage("dungeonboss", L.tabDungeonBoss, 0)
     f.raidPage = CreateBossPage("raidboss", L.tabRaidBoss, 1)
     f.professionPage = CreateProfessionPage("profession", L.tabProfession)
+    f.bountyPage = CreateBountyPage("bountyhunter", L.tabBounty, 5)
 
     f:SetScript("OnShow", function(self)
         self:SelectTab(self.activeTab or "flightpoint")

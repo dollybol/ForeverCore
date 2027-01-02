@@ -14,6 +14,7 @@
 #include "Creature.h"
 #include "DB2Stores.h"
 #include "DatabaseEnv.h"
+#include "Group.h"
 #include "InstanceResetSchedule.h"
 #include "Item.h"
 #include "ItemTemplate.h"
@@ -110,6 +111,18 @@ struct StoryChain
     bool Enabled = true;
     std::vector<uint32> Quests;
     std::set<uint32> Finals;
+};
+
+struct RareCreature
+{
+    uint32 Entry = 0;
+    std::string Name;
+    uint16 MapId = 0;
+    uint8 MinLevel = 0;
+    uint8 MaxLevel = 0;
+    uint8 Classification = 0;
+    uint32 DisplayId = 0;
+    uint32 Points = 1;
 };
 
 struct AccountQuestState
@@ -236,6 +249,29 @@ public:
             "`ClaimedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
             "PRIMARY KEY (`AccountID`,`ProfessionKey`)"
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        WorldDatabase.DirectPExecute(
+            "CREATE TABLE IF NOT EXISTS `collection_points_rare` ("
+            "`CreatureEntry` INT UNSIGNED NOT NULL,"
+            "`Name` VARCHAR(128) NOT NULL,"
+            "`MapId` SMALLINT UNSIGNED NOT NULL DEFAULT 0,"
+            "`MinLevel` TINYINT UNSIGNED NOT NULL DEFAULT 0,"
+            "`MaxLevel` TINYINT UNSIGNED NOT NULL DEFAULT 0,"
+            "`Classification` TINYINT UNSIGNED NOT NULL DEFAULT 0,"
+            "`DisplayId` INT UNSIGNED NOT NULL DEFAULT 0,"
+            "`Points` INT UNSIGNED NOT NULL DEFAULT 1,"
+            "`Ordering` INT UNSIGNED NOT NULL DEFAULT 0,"
+            "`Enabled` TINYINT UNSIGNED NOT NULL DEFAULT 1,"
+            "PRIMARY KEY (`CreatureEntry`),"
+            "KEY `idx_group` (`MapId`,`MinLevel`,`Ordering`)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        CharacterDatabase.DirectPExecute(
+            "CREATE TABLE IF NOT EXISTS `collection_points_rare` ("
+            "`AccountID` INT UNSIGNED NOT NULL,"
+            "`CreatureEntry` INT UNSIGNED NOT NULL,"
+            "`Points` INT UNSIGNED NOT NULL DEFAULT 1,"
+            "`ClaimedAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+            "PRIMARY KEY (`AccountID`,`CreatureEntry`)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
     }
 
     void LoadTables()
@@ -250,6 +286,8 @@ public:
         _professionOrder.clear();
         _professionItems.clear();
         _professionItemIds.clear();
+        _rares.clear();
+        _rareByEntry.clear();
 
         if (QueryResult result = WorldDatabase.Query(
             "SELECT InstanceKey, Name, Kind, ResetInterval, ClearBonus, Ordering FROM collection_points_instance WHERE Enabled = 1 ORDER BY Ordering, InstanceKey"))
@@ -379,8 +417,33 @@ public:
             } while (result->NextRow());
         }
 
-        TC_LOG_INFO("module.collectionpoints", "Loaded {} collection point instances, {} bosses, {} story chains and {} profession items (enabled={})",
-            _instances.size(), _bosses.size(), _stories.size(), _professionItemIds.size(), _settings.Enabled);
+        if (QueryResult result = WorldDatabase.Query(
+            "SELECT CreatureEntry, Name, MapId, MinLevel, MaxLevel, Classification, DisplayId, Points "
+            "FROM collection_points_rare WHERE Enabled = 1 ORDER BY Ordering, CreatureEntry"))
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+                RareCreature rare;
+                rare.Entry = fields[0].GetUInt32();
+                rare.Name = Sanitize(fields[1].GetString());
+                rare.MapId = fields[2].GetUInt16();
+                rare.MinLevel = fields[3].GetUInt8();
+                rare.MaxLevel = fields[4].GetUInt8();
+                rare.Classification = fields[5].GetUInt8();
+                rare.DisplayId = fields[6].GetUInt32();
+                rare.Points = fields[7].GetUInt32();
+                if (!rare.Entry || _rareByEntry.count(rare.Entry))
+                    continue;
+                if (rare.Name.empty())
+                    rare.Name = "Creature " + std::to_string(rare.Entry);
+                _rares.push_back(rare);
+                _rareByEntry.emplace(rare.Entry, rare);
+            } while (result->NextRow());
+        }
+
+        TC_LOG_INFO("module.collectionpoints", "Loaded {} collection point instances, {} bosses, {} story chains, {} profession items and {} rare creatures (enabled={})",
+            _instances.size(), _bosses.size(), _stories.size(), _professionItemIds.size(), _rares.size(), _settings.Enabled);
     }
 
     CollectionSettings const& Settings() const { return _settings; }
@@ -487,7 +550,10 @@ public:
 
         auto bossItr = _bossByEntry.find(killed->GetEntry());
         if (bossItr == _bossByEntry.end())
+        {
+            GrantRareKill(killer, killed);
             return;
+        }
 
         Map* map = killed->GetMap();
         if (!map)
@@ -508,6 +574,49 @@ public:
                 continue;
             GrantBossKill(accountId, player, boss, inst, periodKey);
         }
+    }
+
+    // Bounty Hunter: first kill of a wild rare / rare-elite creature awards points once per account.
+    void GrantRareCredit(Player* player, RareCreature const& rare)
+    {
+        if (!player || !player->GetSession() || player->GetSession()->IsBot())
+            return;
+        uint32 accountId = player->GetSession()->GetAccountId();
+        if (!accountId)
+            return;
+        if (CharacterDatabase.PQuery(
+            "SELECT 1 FROM collection_points_rare WHERE AccountID = {} AND CreatureEntry = {}", accountId, rare.Entry) != nullptr)
+            return;
+
+        CharacterDatabase.DirectPExecute(
+            "INSERT IGNORE INTO `collection_points_rare` (`AccountID`,`CreatureEntry`,`Points`) VALUES ({}, {}, {})",
+            accountId, rare.Entry, rare.Points);
+        AddBalance(accountId, rare.Points);
+        if (_settings.Announce)
+            ChatHandler(player->GetSession()).SendSysMessage(
+                Trinity::StringFormat("首次击杀稀有怪「{}」，获得 {} 积分！", rare.Name, rare.Points));
+        TC_LOG_INFO("module.collectionpoints", "account {} killed rare creature {} ({}) (+{} points)",
+            accountId, rare.Entry, rare.Name, rare.Points);
+    }
+
+    // Only the killing player and his party members get credit; unrelated players on the same map do not.
+    // When a bot lands the killing blow, its real group members still receive credit.
+    void GrantRareKill(Player* killer, Creature* killed)
+    {
+        if (!killer || !killed)
+            return;
+        auto itr = _rareByEntry.find(killed->GetEntry());
+        if (itr == _rareByEntry.end())
+            return;
+
+        RareCreature const& rare = itr->second;
+        if (Group* group = killer->GetGroup())
+        {
+            for (GroupReference const& ref : group->GetMembers())
+                GrantRareCredit(ref.GetSource(), rare);
+        }
+        else
+            GrantRareCredit(killer, rare);
     }
 
     static bool IsTaxiNodeInMask(uint32 nodeId, TaxiMask const& mask)
@@ -931,6 +1040,35 @@ public:
                     + (collected ? "1" : "0") + "|" + (canCollect ? "1" : "0") + "|" + itemName);
             }
         }
+        // Bounty Hunter: wild rare / rare-elite creatures, grouped by continent x level band on the client.
+        std::set<uint32> rareClaimed;
+        if (QueryResult result = CharacterDatabase.PQuery(
+            "SELECT CreatureEntry FROM collection_points_rare WHERE AccountID = {}", accountId))
+        {
+            do
+                rareClaimed.insert((*result)[0].GetUInt32());
+            while (result->NextRow());
+        }
+        LocaleConstant const locale = player->GetSession()->GetSessionDbcLocale();
+        for (RareCreature const& rare : _rares)
+        {
+            std::string mapName;
+            if (MapEntry const* mapEntry = sMapStore.LookupEntry(rare.MapId))
+            {
+                char const* name = mapEntry->MapName[locale];
+                if (!name || !*name)
+                    name = mapEntry->MapName[DEFAULT_LOCALE];
+                if (name && *name)
+                    mapName = Sanitize(name);
+            }
+            if (mapName.empty())
+                mapName = "Map " + std::to_string(rare.MapId);
+            SendAddonLine(player, "R|" + seq + "|" + std::to_string(rare.MapId) + "|" + mapName + "|"
+                + std::to_string(rare.Entry) + "|" + rare.Name + "|" + std::to_string(rare.MinLevel)
+                + "|" + std::to_string(rare.MaxLevel) + "|" + std::to_string(rare.Points)
+                + "|" + (rareClaimed.count(rare.Entry) ? "1" : "0") + "|" + std::to_string(rare.DisplayId)
+                + "|" + std::to_string(rare.Classification));
+        }
         SendAddonLine(player, "E|" + seq);
     }
 
@@ -1164,6 +1302,8 @@ private:
     std::vector<std::string> _professionOrder;
     std::unordered_map<std::string, std::vector<ProfessionItem>> _professionItems;
     std::unordered_set<uint32> _professionItemIds;
+    std::vector<RareCreature> _rares;
+    std::unordered_map<uint32, RareCreature> _rareByEntry;
 };
 
 class collection_points_world : public WorldScript
